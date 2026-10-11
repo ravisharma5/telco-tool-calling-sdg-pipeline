@@ -1,9 +1,6 @@
 # Telecom Tool-Calling SDG Pipeline
 
-A synthetic data generation pipeline for telecom tool-calling training data,
-built on Red Hat AI Innovation Team's
-[`sdg_hub`](https://github.com/Red-Hat-AI-Innovation-Team/sdg_hub)
-`MCP Server Distillation` flow.
+A synthetic data generation machenism for telecom tool-calling training. The pipeline uses the Red Hat AI Innovation Team's [`sdg_hub`](https://github.com/Red-Hat-AI-Innovation-Team/sdg_hub) `MCP Server Distillation` flow.
 
 A teacher model explores an MCP server's tools, generates realistic
 NOC-style questions, executes real tool-calling trajectories against the
@@ -31,115 +28,88 @@ flowchart LR
 
 Two things worth knowing before you dive in:
 
-- The teacher model that `sdg/config/flow-training.yaml` configures and the
-  model that actually makes tool-calling decisions **are not necessarily the
-  same model**. See "Two different places the model lives" below.
-- The pipeline itself is plain Python underneath. OpenShift AI / Kubeflow
-  Pipelines (Option A below) is how I actually ran this in production and
-  the path I'd recommend; a plain Python run (Option B) also works if you
-  just want to try it out first.
+- The model named in `sdg/config/flow-training.yaml` and the model that chooses tools can be different. See "Two places the model is configured".
+- The scripts are plain Python. I ran them on OpenShift AI / Kubeflow Pipelines (Option A), and I'd do that again for a real curriculum. Option B is the same scripts on a laptop, which is enough for a first look.
 
 ## What you need
 
-- **An MCP Gateway** in front of a full set of domain MCP servers. To use
-  the curriculum in `sdg/config/seed-scenarios.yaml` as-is, your gateway
-  needs to cover:
-  - TMF642 (alarms)
-  - TMF628 (performance / measurement jobs)
-  - TMF621 (trouble tickets)
-  - NWDAF (network analytics)
-  - CAMARA (device location)
-  - a device-layer server (interfaces / BGP / show commands)
+### MCP Gateway
+
+The gateway has to front the domain MCP servers. `sdg/config/seed-scenarios.yaml` assumes these are present:
+
+- TMF642 (alarms)
+- TMF628 (performance / measurement jobs)
+- TMF621 (trouble tickets)
+- NWDAF (network analytics)
+- CAMARA (device location)
+- a device-layer server (interfaces, BGP, show commands)
 
   `materialize_seeds.py` resolves every `tool_subset` entry against your
   gateway's live `tools/list`, and it **fails loudly** if a name doesn't
-  resolve — on purpose, so a naming mismatch surfaces immediately instead of
+  resolve, on purpose, so a naming mismatch surfaces immediately instead of
   quietly producing broken seeds you don't notice three steps later. Only
   have some of these domains? Trim `seed-scenarios.yaml` to match, or write
   your own scenarios against your own tools. Auth is JWT over MCP Streamable
   HTTP, `client_credentials` grant against any OIDC provider (I used
   Keycloak).
 
-- **A teacher model** behind an OpenAI-compatible or LiteLLM-supported chat
-  completions endpoint with function calling. I ran a self-hosted Gemma 4
-  31B on vLLM. Anything LiteLLM supports should work, including a hosted API
-  like Gemini — more on that further down.
+- **A teacher model** behind an OpenAI-compatible or a chat completions endpoint with function calling. I ran a self-hosted Gemma 4 31B on vLLM. Anything LiteLLM supports should work, including a hosted API like Gemini — more on that further down.
 
-- **A Langflow instance.** This is the part people skip past and then get
-  confused by later: Langflow is the agent runtime that actually drives
-  tool-calling (`sdg_hub`'s `AgentBlock` calls out to it), and the agent's
-  system prompt lives *inside Langflow*, not in any config file in this
-  repo. That distinction matters more than it sounds like it should — see
-  "What I learned" below.
+### Teacher model
 
-## Deployment options
+An OpenAI-compatible or a chat completions endpoint with function calling. I used a self-hosted Gemma 4 31B on vLLM. A hosted API such as Gemini works too. The model split is described further down.
 
-Pick one. Both produce the same output.
+### Langflow
 
-### Option A — OpenShift AI / Kubeflow Pipelines (recommended)
+Langflow is the agent that calls the tools. `sdg_hub`'s `AgentBlock` talks to it. The system prompt is stored in Langflow, which I didn't realize until a run did something no file in this repo could explain. See "What I learned".
 
-This is what I actually ran in production, and what I'd recommend by
-default rather than treating it as the advanced path. You get: per-tier
-resilience (a failure in tier 4 doesn't erase tiers 1-3), result caching
-across reruns, and every run's artifacts browsable afterward instead of
-buried in pod logs.
+## Deployment
 
-What's included in `sdg/openshift/` and `sdg/pipelines/`:
+Both options write the same files.
 
-- `Dockerfile` — bakes `sdg_hub` and this repo's `sdg/` package into one
-  image. Build from the repo root:
+### Option A: OpenShift AI / Kubeflow Pipelines
+
+This is what I ran. A failure in tier 4 leaves tiers 1-3 on disk. Generation tasks are cached, so a resubmit after an infra problem skips tiers that already finished. Artifacts stay in object storage, which is easier to inspect than pod logs.
+
+`sdg/openshift/` and `sdg/pipelines/` contain:
+
+- `Dockerfile` packs `sdg_hub` and this repo's `sdg/` package into one image. Build from the repo root:
+
   ```bash
   oc new-build --binary --name=sdg-pipeline --strategy=docker
   oc start-build sdg-pipeline --from-dir=. --follow
   ```
-- `sdg-dspa.yaml` — a `DataSciencePipelinesApplication` (OpenShift AI's
-  Kubeflow Pipelines server), using a self-hosted S3-compatible store
-  ([Garage](https://garagehq.deuxfleurs.fr/)) for artifacts rather than
-  MinIO. Why not MinIO: its public images started returning
-  "unauthorized" on anonymous pull partway through this project — a
-  distribution policy change, not a bad tag. `garage.yaml` deploys Garage
-  itself.
-- `sdg-dspa-submit-rbac.yaml` — a `RoleBinding` the DSPA operator
-  deliberately doesn't create for you (which identity gets API access is a
-  deployment decision, not the operator's to make). Without it,
-  `kfp.Client()` calls against the DSPA's API server get a 403.
-- `sdg-dry-run-job.yaml` — a plain Kubernetes `Job`, no Kubeflow Pipelines
-  needed, if you just want to run the whole thing once on a cluster without
-  standing up a DSPA at all.
-- `sdg/pipelines/sdg_production_pipeline.py` — the actual KFP pipeline:
-  one task per curriculum tier (so a late failure doesn't lose earlier
-  tiers), caching enabled on generation tasks (a resubmit after an
-  unrelated infra hiccup skips tiers that already succeeded), coverage
-  report and evaluation running in parallel once generation finishes.
 
-Rough order of operations:
+- `sdg-dspa.yaml` is a `DataSciencePipelinesApplication`, OpenShift AI's Kubeflow Pipelines server. Artifacts go to [Garage](https://garagehq.deuxfleurs.fr/), a self-hosted S3 store, via `garage.yaml`. I moved off MinIO after its public images started returning "unauthorized" on anonymous pull. That was a distribution policy change midway through the project.
 
-1. Apply `sdg-dspa-s3-credentials` Secret, then `garage.yaml`, then
-   `sdg-dspa.yaml`. Wait for the DSPA to report `Ready`.
+- `sdg-dspa-submit-rbac.yaml` is a `RoleBinding`. The DSPA operator will not create it, because it doesn't decide which identity may call the API. Without the binding, `kfp.Client()` gets a 403.
+
+- `sdg-dry-run-job.yaml` is a plain Kubernetes `Job`. Use it for a single cluster run when you don't want a DSPA.
+
+- `sdg/pipelines/sdg_production_pipeline.py` is the pipeline. One task per curriculum tier, so a late failure keeps the earlier tiers. Generation tasks have caching on. After generation, the coverage report and evaluation run in parallel.
+
+Order I used:
+
+1. Apply the `sdg-dspa-s3-credentials` Secret, then `garage.yaml`, then `sdg-dspa.yaml`. Wait until the DSPA reports `Ready`.
 2. Apply `sdg-dspa-submit-rbac.yaml`.
-3. Build and push the image (see `Dockerfile` above).
-4. Create the Secrets the pipeline expects: `keycloak-client-secret-sdg-pipeline`,
-   `maas-rhdp-api-key` (or your model API key), `langflow-api-key-sdg-pipeline`.
+3. Build and push the image (`Dockerfile` above).
+4. Create the Secrets the pipeline reads: `keycloak-client-secret-sdg-pipeline`, `maas-rhdp-api-key` (or your model API key), and `langflow-api-key-sdg-pipeline`.
 5. Compile and submit:
+
    ```bash
    pip install kfp kfp-kubernetes
    python3 -m sdg.pipelines.sdg_production_pipeline
-   # then submit via kfp.Client() against the DSPA's in-cluster API
-   # server (port 8443) -- the DSPA's external Route is OAuth-proxied
-   # and awkward for scripted submission; an in-cluster pod using its
-   # own ServiceAccount token is the simpler path.
+   # Submit with kfp.Client() to the DSPA's in-cluster API server
+   # on port 8443. The external Route sits behind an OAuth proxy,
+   # which makes scripted submission awkward. An in-cluster pod
+   # using its own ServiceAccount token is simpler.
    ```
 
-If you're not on OpenShift AI specifically but do have some other Kubeflow
-Pipelines install, `sdg_production_pipeline.py` should still work — swap
-`sdg-dspa.yaml` for however your Kubeflow install provisions artifact
-storage, and adjust the `IMAGE` constant to wherever you push images.
+On a Kubeflow Pipelines install that isn't OpenShift AI, `sdg_production_pipeline.py` should still run. Replace `sdg-dspa.yaml` with your artifact storage, and set the `IMAGE` constant to the registry you push to.
 
-### Option B — plain Python, no cluster needed
+### Option B: plain Python
 
-No OpenShift AI, no Kubernetes at all. Good for trying the pipeline out
-before committing to Option A's setup, or for a one-off run on a laptop or
-VM with network access to your MCP Gateway and model endpoint.
+No cluster. Fine for a first run on a laptop or VM that can reach the MCP Gateway and the model endpoint. Once tiers take hours, Option A's cache and per-tier tasks are worth the setup.
 
 ```bash
 pip install "sdg-hub==0.9.4" jsonschema pyyaml pandas requests
@@ -156,38 +126,31 @@ export KEYCLOAK_URL="https://your-keycloak.example.com"
 python3 -m sdg.scripts.materialize_seeds --gateway-url "$GATEWAY_URL" \
   --keycloak-url "$KEYCLOAK_URL" --client-id <your-client-id>
 
-# 2. Dry run first -- a handful of examples, enough to validate the OSFT
-#    format with your training team before spending real compute
+# 2. Dry run first. A handful of examples is enough to check the OSFT
+#    format with the training team before you spend real compute.
 python3 -m sdg.scripts.run-generation --dry-run
 
-# 3. Full run (pick tiers, or all 5)
+# 3. Full run. Pass the tiers you want, or all 5.
 python3 -m sdg.scripts.run-generation \
   --tiers single_tool,parallel,sequential,multi_turn,closed_loop
 
-# 4. Column-mapping, OSFT validation, dual-format delivery
+# 4. Column mapping, OSFT validation, dual-format delivery
 python3 -m sdg.scripts.run-evaluation
 
-# 5. Which tools actually got exercised vs. which scenarios intended
+# 5. Which tools were actually called, against what the scenarios asked for
 python3 -m sdg.scripts.tool_coverage_report \
   --input sdg/data/raw/some_tier_raw.jsonl --output-dir sdg/data/raw/
 ```
 
-Output: `sdg/data/delivery/{single-turn,multi-turn}.jsonl`.
+Output goes to `sdg/data/delivery/{single-turn,multi-turn}.jsonl`.
 
-No per-tier resilience here — if `run-generation.py` dies partway through,
-you restart from wherever `--tiers` picks back up. Fine for a dry run or a
-small curriculum; Option A earns its setup cost once you're generating at
-real volume.
+If `run-generation.py` dies partway, start again with `--tiers` set to whatever is left. That's fine for a dry run. It gets old at full volume.
 
 ## Example run
 
-Real numbers from a run I did against all 5 curriculum tiers, 21
-hand-curated seed scenarios, one Gemma 4 31B replica. Full output is in
-[`examples/first-production-run/`](examples/first-production-run/) —
-`single-turn.jsonl`, `multi-turn.jsonl`, the full coverage report, and a
-6-row sample of the coverage-gate failures discussed below.
+From a run I did: all 5 curriculum tiers, the 21 scenarios in `seed-scenarios.yaml`, one Gemma 4 31B replica. Files are in [`examples/first-production-run/`](examples/first-production-run/): `single-turn.jsonl`, `multi-turn.jsonl`, the coverage report, and a 6-row sample of the coverage-gate failures.
 
-106 examples delivered, by tier:
+106 examples came out:
 
 | Tier | Examples |
 |---|---|
@@ -197,28 +160,15 @@ hand-curated seed scenarios, one Gemma 4 31B replica. Full output is in
 | multi_turn | 10 |
 | closed_loop | 0 |
 
-Three tools were never called, not once, across all 106 examples:
+Three tools were never called in any of those 106 examples:
 
 - `telecomshow_interface_detail`
 - `tmf628retrieveTrackingRecord`
 - `tmf642acknowledge_alarm`
 
-Here's the part I didn't expect going in: this isn't really a "closed_loop
-tier" problem. It's these three specific tools. Two of the four `sequential`
-scenarios need one of these tools and produced zero examples each — same
-failure, just not labeled "closed_loop." Every scenario that needed
-`telecomshow_interface_detail`, `tmf628retrieveTrackingRecord`, or
-`tmf642acknowledge_alarm`, in any tier, failed the tool-coverage gate on
-every attempt. Scenarios that didn't need those three tools worked fine,
-regardless of how many other tools they needed or how dependent the calls
-were on each other.
+I first read the zero in `closed_loop` as a broken tier. The misses line up with those three names, and they show up in other tiers too. Two of the four `sequential` scenarios need one of them and also produced nothing. Every scenario that listed any of the three failed the coverage gate on every attempt. Scenarios that left them out completed, including ones with several dependent calls.
 
-All three of those tools are the kind a NOC engineer reaches for out of
-professional judgment, not because a question spelled it out: pull
-interface diagnostics while you're correlating an alarm, check a tracking
-record after listing a performance job, acknowledge an alarm you're actively
-working. None of that is hard to call mechanically — the schema isn't
-unusual, the arguments aren't tricky. The model just never decided to.
+A NOC engineer pulls interface detail while correlating an alarm, checks a tracking record after listing a performance job, and acknowledges an alarm they're already working. The question doesn't have to name the tool. The schemas and arguments are ordinary. The model still never called them.
 
 ### What this means if you're fine-tuning an SLM for telecom
 
@@ -228,9 +178,7 @@ gap — same tools skipped, same pattern. The fix, for both models, was a
 missing instruction in the agent's system prompt, not a bigger model. (Full
 story in "The biggest one" under "What I learned," further down.)
 
-That result changes what I'd take away from this, and I think it's the
-actual argument for why this kind of data matters for a telecom SLM
-specifically:
+I had assumed a frontier model would already know to correlate before escalating, and to pull the diagnostic that matches the fault. It didn't. That habit is scarce in general pretraining. I wouldn't try a bigger base model next.
 
 - This isn't a capacity problem. A 31B open model and a frontier hosted
   model made the identical mistake by default. Telecom NOC escalation
@@ -265,125 +213,65 @@ sdg/
   config/        flow-training.yaml, flow-evaluation.yaml, seed-scenarios.yaml
   lib/           osft_validation.py, trace_utils.py, streaming_llm_chat_block.py
   scripts/       run-generation.py, run-evaluation.py, materialize_seeds.py,
-                 serialize_osft.py, tool_coverage_report.py, + *.sh helpers
-  notebooks/     dry-run / exploration / production-run Jupyter notebooks
-  pipelines/     Kubeflow Pipelines definition (Option B)
-  openshift/     Dockerfile + Kubernetes manifests (Option B; sdg-dry-run-job.yaml
-                 works standalone without the rest)
+                 serialize_osft.py, tool_coverage_report.py, *.sh helpers
+  notebooks/     dry-run, exploration, and production-run notebooks
+  pipelines/     Kubeflow Pipelines definition (Option A)
+  openshift/     Dockerfile and Kubernetes manifests (Option A).
+                 sdg-dry-run-job.yaml can run on its own.
 
 mcp/camara/specs/camara_location_retrieval.yaml
-  The one OpenAPI spec osft_validation.py needs for its tool-output schema
-  check (only camararetrieve_location has a verified response-schema mapping
-  right now). A standard public CAMARA spec, included so that check works
-  out of the box. Not part of the actual MCP server/gateway infrastructure,
-  which is out of scope for this repo.
 ```
 
-## What I learned running this (read before you scale up)
+`osft_validation.py` needs that OpenAPI file for its tool-output schema check. Right now only `camararetrieve_location` has a verified response-schema mapping. The spec is a public CAMARA document, included so the check works without extra setup. The MCP servers and the gateway are outside this repo.
 
-A few things cost me real time. Passing them on.
+## What I learned running this
 
-**`sdg_hub`'s API didn't match what I expected from the docs.** I'd assumed
-a dedicated "evaluation" flow existed for three-stage verification (format,
-execution, semantic). It didn't, at least not in the version I installed —
-that checking already happens inside the training flow's own blocks. So
-`run-evaluation.py` isn't a second generation pass. It's column mapping,
-OSFT validation, and delivery. Worth knowing before you go looking for a
-flow that isn't there.
+These are the ones that cost me time.
 
-**Turn on streaming if your model endpoint sits behind a load balancer with
-an idle-connection timeout.** Non-streaming completions send nothing back
-until the whole response is ready. At slow decode speeds that can outlast
-the LB's idle window, and it just looks like a random, unreproducible 504.
-`sdg/lib/streaming_llm_chat_block.py` patches `sdg_hub`'s `LLMChatBlock` to
-stream internally — apply it before loading any flow if you're chasing
-mystery timeouts. It's probably this.
+### No separate eval flow
 
-**The biggest one: a model can call tools correctly and still never produce
-a complete workflow, simply because nobody told it to.** My teacher model
-reliably called 2 of the 5 tools a "closed loop" scenario needed (list an
-alarm, open a ticket) and never touched the rest (performance-correlation
-data), even across resamples. I assumed that meant the model wasn't strong
-enough. It wasn't that. The actual fix was one missing instruction in the
-Langflow agent's system prompt:
+I expected `sdg_hub` to ship an evaluation flow for format, execution, and semantic checks. In the version I installed, those checks already run inside the training flow. `run-evaluation.py` maps columns, validates OSFT, and writes the delivery files.
 
-> Gather full diagnostic context before escalating. Never act on one data
-> point when correlating tools are available.
+### Stream if a load balancer is in front of the model
 
-With that sentence added, the same model went from systematic failure to 4
-or 5 out of 5 tools. No model swap. If you hit a narrow, specific,
-reproducible gap in what tools get called, check the agent's instructions
-before reaching for a bigger model.
+A non-streaming completion stays quiet until the whole response is ready. Slow decode can outlast the balancer's idle timeout, and the symptom is a 504 that a retry doesn't reproduce. `sdg/lib/streaming_llm_chat_block.py` patches `sdg_hub`'s `LLMChatBlock` so it streams internally. Import that before you load a flow. When I chased random 504s, this was the cause.
 
-**The tool-coverage gate does real work, not just bookkeeping.** For
-scenarios with a known `tool_subset`, `run-generation.py` resamples up to 3
-times if a trajectory didn't call everything it was supposed to, before
-giving up and logging it as a coverage failure. That goes to its own
-`*_coverage_failed.jsonl`, not silently dropped. Run `tool_coverage_report.py`
-against your output — which tools never got exercised at all usually tells
-you more than the raw example count does.
+### One missing prompt line
 
-**Budget time around the agent-calling steps, not the concurrency knobs.**
-`sdg_hub`'s `LLMChatBlock` steps (question generation, quality judging)
-respect `max_concurrency`. The `AgentBlock` steps that actually do the
-tool-calling don't — in my testing they ran strictly sequentially no matter
-what I set. At moderate volume, with one self-hosted model replica, that
-worked out to roughly 2-3.5 hours per curriculum tier.
+On closed-loop scenarios the teacher model called 2 of the 5 tools it was supposed to: list an alarm, open a ticket. It left the performance-correlation calls alone, including across resamples. I treated that as a weak model. The Langflow agent was missing this instruction:
 
-### Two different places the model lives
+> Gather full diagnostic context before escalating. Never act on one data point when correlating tools are available.
 
-Easy to conflate, worth separating clearly:
+With that sentence, the same model hit 4 or 5 of the 5 tools. On a gap this narrow, I'd read the agent prompt before swapping models.
 
-- `sdg/config/flow-training.yaml`'s `model_config` controls `sdg_hub`'s own
-  direct calls — question generation, quality judging. Swapping this to a
-  hosted API is a one-line change: `gemini/<model-name>` plus an API key.
-- **Langflow's Agent component** is what actually decides which tools get
-  called, and it's configured inside Langflow itself, not in anything this
-  repo ships. If you want a hosted model making tool-calling decisions, you
-  have to point Langflow's agent at it directly. Changing `model_config`
-  alone won't touch that behavior at all.
+### Coverage failures
 
-Before committing to a pipeline-wide model swap because generation feels
-weak: test the stronger model against your actual failing scenarios first
-(real multi-turn tool execution against your live gateway), not just a
-one-shot prompt. In my case, "the model is too weak" was the wrong
-diagnosis. It was one missing sentence in a system prompt.
+For a scenario with a known `tool_subset`, `run-generation.py` resamples up to 3 times when a trajectory misses a required tool. After that it writes the row to `*_coverage_failed.jsonl` and moves on. Run `tool_coverage_report.py` on the output. A run can look fine by example count while a few tools are absent from all of it.
 
-**Why `flow-training.yaml` mentions LiteLLM at all, if your model endpoint
-is already OpenAI-compatible:** it's not an extra layer fighting that
-compatibility, it's what `sdg_hub`'s `LLMChatBlock` is built on internally —
-every call that block makes goes through LiteLLM's `acompletion()`, which
-isn't something this repo chose on top of an already-compatible endpoint.
-The `hosted_vllm/<model-name>` prefix just tells LiteLLM "this is a plain
-OpenAI-compatible endpoint, send requests straight to `api_base`" — it's a
-pass-through, not a competing abstraction. Point `api_base` at whatever
-fronts your model (a gateway proxy, vLLM directly, anything serving
-`/v1/chat/completions`) and it works the same way. I haven't verified
-whether Langflow's Agent component also routes through LiteLLM for its own
-calls or talks to an OpenAI-compatible endpoint directly — worth checking
-if you want to rule out LiteLLM entirely on that side.
+### The slow part ignores max_concurrency
+
+`LLMChatBlock` steps (question generation, quality judging) honor `max_concurrency`. The `AgentBlock` steps that call tools didn't, in my testing. They ran one after another regardless of the setting. With one self-hosted replica, a curriculum tier took about 2 to 3.5 hours.
+
+### Two places the model is configured
+
+`model_config` in `sdg/config/flow-training.yaml` is what `sdg_hub` uses for its own calls: question generation and quality judging. Pointing that at a hosted API is a one-line change, `gemini/<model-name>` plus an API key.
+
+Tool choice happens in Langflow's Agent component, configured in Langflow. Changing `model_config` leaves that alone. To have a hosted model pick tools, point the Langflow agent at it.
+
+If a run looks weak, try the stronger model on the scenarios that are actually failing, with real multi-turn calls against the live gateway. A one-shot prompt hid this from me. I had the model down as too weak. The system prompt was missing a line.
+
+### Why flow-training.yaml mentions LiteLLM
+
+`sdg_hub`'s `LLMChatBlock` sends every call through LiteLLM's `acompletion()`. That's how the block is built, even when the endpoint already speaks OpenAI's API. The `hosted_vllm/<model-name>` prefix tells LiteLLM to forward the request to `api_base` as-is. Set `api_base` to whatever fronts the model: a gateway proxy, vLLM, anything serving `/v1/chat/completions`.
+
+I haven't checked whether Langflow's Agent component also goes through LiteLLM, or calls an OpenAI-compatible endpoint on its own. Look there if you want LiteLLM off that path.
 
 ## Troubleshooting
 
-**`yaml.safe_load` does not expand `${VAR}` placeholders** — expected. The
-pipeline scripts expand env vars themselves (including bash's
-`${VAR:-default}` form, which `os.path.expandvars()` doesn't support) after
-loading the YAML. Seeing a literal `${SOME_VAR}` in an error means you're
-loading the YAML some other way.
+`yaml.safe_load` leaves `${VAR}` alone. The pipeline scripts expand env vars after loading the YAML, including bash `${VAR:-default}`, which `os.path.expandvars()` doesn't handle. A literal `${SOME_VAR}` in an error means some other code loaded the file.
 
-**Empty tool-call arrays from your model** — check your model server's
-tool-call parser matches your model family. vLLM's `--tool-call-parser` flag
-has model-specific values; the wrong one can silently produce no tool calls
-at all.
+Empty tool-call arrays: the model server's tool-call parser probably doesn't match the model. vLLM's `--tool-call-parser` takes model-specific values. The wrong one can return no tool calls and no error.
 
-**`EmptyDatasetError` from a quality-filter block** — can happen
-legitimately if an entire resample batch fails a quality gate (I hit this on
-a coverage-gate resample of one hard seed). `run-generation.py`'s retry loop
-treats it as "zero survivors this attempt," not a fatal error. If you're
-extending this pipeline, make any custom retry logic around
-`flow.generate()` do the same.
+`EmptyDatasetError` from a quality-filter block can be legitimate. I hit it when an entire resample batch failed the quality gate on a hard seed. `run-generation.py` counts that attempt as zero survivors and continues. Custom retry logic around `flow.generate()` should do the same.
 
-**Agent returns empty tool traces** — verify the MCP session handshake
-actually succeeds (`Mcp-Session-Id` header on the `initialize` response),
-and that Langflow's MCP Tools component is wired to the Agent's `tools`
-input, not just sitting unconnected on the canvas.
+Empty tool traces from the agent: confirm the MCP handshake completes (`Mcp-Session-Id` on the `initialize` response), and that Langflow's MCP Tools component is wired to the Agent's `tools` input. A component sitting unconnected on the canvas is unused.
