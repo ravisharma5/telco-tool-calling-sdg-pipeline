@@ -57,7 +57,7 @@ An OpenAI-compatible or a chat completions endpoint with function calling. I use
 
 ### Langflow
 
-Langflow is the agent that calls the tools. `sdg_hub`'s `AgentBlock` talks to it. The system prompt is stored in Langflow. Paste `sdg/config/langflow-agent-system-prompt.md` into your Agent component's `system_prompt` field to start from the same prompt this pipeline used, including the fix described below.
+Langflow is the agent that calls the tools. `sdg_hub`'s `AgentBlock` talks to it. The system prompt is stored in Langflow. Paste `sdg/config/langflow-agent-system-prompt.md` into your Agent component's `system_prompt` field to start from the same prompt this pipeline used — see "One missing prompt line" under "What I learned" for a telecom-specific addition I tried there that didn't actually hold up, so you don't repeat the experiment.
 
 ## Deployment
 
