@@ -22,11 +22,9 @@
 #   GPU_MEM_UTIL     0.90
 #   PORT             8000
 #
-# References:
-#   - D-08: Gemma 4 31B dense as teacher model
-#   - D-09: vLLM --enable-auto-tool-choice --tool-call-parser gemma4
-#   - D-10: GPU access already available on separate RHOAI cluster
-#   - Pitfall 3: --max-num-seqs mitigates concurrent pad-token bug
+# Notes:
+#   - --max-num-seqs limits concurrent sequences to avoid a pad-token bug
+#     in vLLM's batched generation (GitHub vllm-project/vllm#39392).
 
 set -euo pipefail
 

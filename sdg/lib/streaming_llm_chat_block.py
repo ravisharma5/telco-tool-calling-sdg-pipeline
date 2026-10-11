@@ -6,9 +6,9 @@ the full response is generated. At vLLM's measured live throughput
 (10-37 tok/s under this deployment's current config) plus the long system
 prompt in sdg_hub's question_quality_check.yaml, time-to-first-byte
 regularly exceeded even a raised 300s ELB idle timeout, causing a
-litellm.Timeout wrapping an HTML "504 Gateway Time-out" response -- this
-was confirmed live, not assumed (checked and ruled out every layer from the
-HTTPRoute down to the real AWS ELB attributes before concluding this).
+litellm.Timeout wrapping an HTML "504 Gateway Time-out" response -- confirmed
+by checking every layer from the HTTPRoute down to the real AWS ELB
+attributes, not just assumed from the symptom.
 
 sdg_hub==0.9.4's stock LLMChatBlock (core/blocks/llm/llm_chat_block.py)
 has no code path to consume a streamed completion -- `_make_acompletion`

@@ -387,7 +387,7 @@ class TestCLIArguments:
 class TestMainRejectsSchemaInvalidTraces:
     """main() rejects traces whose tool output fails schema validation
     against the tool's documented OpenAPI response, instead of silently
-    writing bad data into the OSFT output (the Phase 4 Prism regression)."""
+    writing bad data into the OSFT output (the Prism dynamic-mode regression)."""
 
     def test_bad_trace_excluded_good_trace_written(self, tmp_path) -> None:
         from sdg.scripts.serialize_osft import main

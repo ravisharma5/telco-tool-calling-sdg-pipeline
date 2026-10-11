@@ -28,11 +28,11 @@ makes a pipeline run's raw examples, coverage report, and delivery files
 all independently inspectable/downloadable from the RHOAI Dashboard's
 Pipelines > Runs > Artifacts view after the fact, not just from pod logs.
 
-One task per tier: the original design ran all
-5 tiers inside a single `generate_examples` step. KFP only uploads a step's
-artifacts once the whole step finishes, so a failure deep into tier 4 or 5
-(confirmed live: an EmptyDatasetError from a coverage-gate resample killed a
-run hours in) lost every earlier tier's output too, forcing a full restart.
+One task per tier: an earlier design ran all 5 tiers inside a single
+`generate_examples` step. KFP only uploads a step's artifacts once the whole
+step finishes, so a failure deep into tier 4 or 5 (an EmptyDatasetError from
+a coverage-gate resample killed a run hours in, once) lost every earlier
+tier's output too, forcing a full restart.
 Splitting into `generate_tier(tier=...)` called once per TIERS entry means
 each tier's raw_output is its own artifact, persisted independently --
 a later tier's failure no longer erases earlier tiers' work. Tier tasks are
@@ -125,8 +125,8 @@ def coverage_report(
 ):
     """Cross-reference every generated row's actual tool trace against its
     scenario's intended_tools (sdg/config/seed-scenarios.yaml), producing
-    the JSON+Markdown report this project uses for both pipeline QA and
-    blog/documentation purposes (04-LEARNINGS.md, 2026-10-09).
+    the JSON+Markdown report this project uses for pipeline QA and for
+    deciding whether a tier needs a stronger teacher model.
 
     Takes one Input[Dataset] per tier (rather than a single merged input)
     since each tier now lands as its own independent artifact -- concatenates
@@ -169,7 +169,7 @@ def evaluate_and_deliver(
     """Three-stage verification (format/execution/semantic), OSFT schema
     validation, and dual-format (single-turn + multi-turn) serialization --
     sdg_hub's mcp_distillation_evaluation flow plus run-evaluation.py's
-    column-mapping and validation steps (D-02, amended D-04, D-20).
+    column-mapping and validation steps.
 
     run-evaluation.py's --input-dir expects one directory containing all
     *_raw.jsonl files, so the five per-tier artifacts are merged into a
@@ -227,10 +227,7 @@ def _wire_env(task: dsl.PipelineTask) -> dsl.PipelineTask:
     description=(
         "Generate telecom tool-calling training examples per tier "
         "(tool-coverage gated, one artifact per tier), report coverage, "
-        "and run three-stage evaluation + OSFT delivery. See "
-        ".planning/phases/04-sdg-pipeline-and-dataset-production/"
-        "04-LEARNINGS.md for the rejection-sampling and per-tier-split "
-        "design rationale."
+        "and run three-stage evaluation + OSFT delivery."
     ),
 )
 def sdg_production_pipeline(
@@ -247,7 +244,7 @@ def sdg_production_pipeline(
             keycloak_url=keycloak_url,
             client_id=client_id,
         )
-        # Caching ON (2026-10-10, 04-LEARNINGS.md): a resubmitted run with
+        # Caching ON: a resubmitted run with
         # identical tier/gateway_url/keycloak_url/client_id inputs will skip
         # a tier that already succeeded in a prior run, instead of redoing
         # it -- this is what "restart after an unrelated infra failure

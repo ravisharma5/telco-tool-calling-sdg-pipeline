@@ -1,9 +1,9 @@
-# Curriculum Seed Taxonomy for SDG-02 Ordering
+# Curriculum Seed Taxonomy
 # ===============================================
 #
 # FIVE-TIER CURRICULUM
 # --------------------
-# Defines the seed scenario taxonomy for SDG-02's curriculum ordering,
+# Defines the seed scenario taxonomy for the curriculum ordering,
 # progressing from simple single-tool calls to complex closed-loop
 # observe-decide-act cycles. Each tier has scenario templates with
 # tool subsets, complexity ratings, and description templates.
@@ -27,10 +27,6 @@
 # materialize_seeds.py reads this file and cross-references the tool
 # subsets with the MCP Gateway's tools/list response to produce the
 # structured seed dataset sdg_hub's training flow expects.
-#
-# References:
-#   SDG-02: Curriculum ordering (single-tool to closed-loop)
-#   04-RESEARCH.md: sdg_hub pipeline mechanics, seed DataFrame structure
 
 tiers:
 

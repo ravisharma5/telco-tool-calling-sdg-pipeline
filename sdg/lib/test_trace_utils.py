@@ -1,5 +1,5 @@
-"""Tests for sdg.lib.trace_utils, focused on the tool-coverage gate added
-for the KFP rejection-sampling pipeline (04-LEARNINGS.md, 2026-10-09)."""
+"""Tests for sdg.lib.trace_utils, focused on the tool-coverage gate used by
+the KFP rejection-sampling pipeline."""
 from __future__ import annotations
 
 import json

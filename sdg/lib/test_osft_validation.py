@@ -254,8 +254,8 @@ class TestFileValidation:
 
 
 class TestToolOutputSchemaValidation:
-    """Catches the Phase 4 class of bug: syntactically valid JSON that does
-    not conform to the tool's actual documented response contract (e.g. a
+    """Catches a class of bug where syntactically valid JSON does not
+    conform to the tool's actual documented response contract (e.g. a
     Prism mock in dynamic mode fabricating wrong structure for a oneOf/
     discriminator schema)."""
 
@@ -276,9 +276,9 @@ class TestToolOutputSchemaValidation:
         assert errors == []
 
     def test_garbled_prism_dynamic_mode_response_fails(self) -> None:
-        """This is the literal shape Prism's --dynamic mode returned live in
-        Phase 4 for this exact tool -- missing 'center', garbage keys instead
-        of 'radius', and no top-level 'lastLocationTime'."""
+        """This is the literal shape Prism's --dynamic mode returned live for
+        this exact tool -- missing 'center', garbage keys instead of
+        'radius', and no top-level 'lastLocationTime'."""
         garbled = json.dumps({"area": {"areaType": "CIRCLE", "et_0e_": 38992682, "tempor36": -95312975.4}})
         errors = validate_tool_output_against_schema("camararetrieve_location", garbled)
         assert errors != []

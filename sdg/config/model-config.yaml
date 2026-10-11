@@ -6,13 +6,8 @@
 # Documents the vLLM serving parameters for the Gemma 4 31B-IT teacher model
 # used by sdg_hub's LLMChatBlock during MCP Server Distillation.
 #
-# This file is a reference for operators deploying vLLM on the separate
-# OpenShift AI cluster (D-06). The actual serving is done by serve-gemma4.sh.
-#
-# References:
-#   D-08: Gemma 4 31B dense teacher model (Apache 2.0)
-#   D-09: vLLM --enable-auto-tool-choice --tool-call-parser gemma4
-#   D-10: GPU access already available on RHOAI cluster
+# This file is a reference for operators deploying vLLM. The actual serving
+# is done by serve-gemma4.sh.
 
 # ─── Model Identity ─────────────────────────────────────────────────────────
 
@@ -36,8 +31,8 @@ gpu_memory_utilization: 0.90
 tool_call_parser: gemma4
 reasoning_parser: gemma4
 
-# Pitfall 3 mitigation: limit concurrent sequences to avoid pad-token bug
-# in vLLM's batched generation (GitHub vllm-project/vllm#39392).
+# Limits concurrent sequences to avoid a pad-token bug in vLLM's batched
+# generation (GitHub vllm-project/vllm#39392).
 max_num_seqs: 64
 
 # ─── Hardware Recommendations ───────────────────────────────────────────────

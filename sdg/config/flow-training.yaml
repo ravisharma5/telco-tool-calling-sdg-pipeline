@@ -4,41 +4,31 @@
 # FLOW CONFIGURATION
 # ------------------
 # Overrides the default flow.yaml from sdg_hub's mcp_distillation_training
-# example flow. Configures the Gemma 4 31B teacher model (via vLLM) and
-# the Langflow agent (wrapping MCP Gateway tools) for the OTel 2.5 SDG
-# pipeline.
+# example flow. Configures the teacher model (via vLLM) and the Langflow
+# agent (wrapping MCP Gateway tools).
 #
 # ENV-VAR INTERPOLATION CONVENTION
 # ---------------------------------
 # Values like ${VLLM_API_KEY} are NOT expanded by yaml.safe_load().
-# The pipeline scripts (run-generation.py, run-evaluation.py) and notebooks
-# use sdg/scripts/load_config.py to load these files with
-# os.path.expandvars() on string values before passing to sdg_hub.
-# Alternatively, set the env vars and the scripts handle interpolation
-# at load time.
+# The pipeline scripts (run-generation.py, run-evaluation.py) load these
+# files with os.path.expandvars() on string values before passing to
+# sdg_hub. Set the env vars and the scripts handle interpolation at load
+# time.
 #
 # Without this step, yaml.safe_load() returns the literal string
 # "${VLLM_API_KEY}" which will fail at runtime.
-#
-# References:
-#   D-01: sdg_hub (Red Hat AI Innovation Team) as SDG framework
-#   D-02: mcp_distillation_training flow for generation
-#   D-08: Gemma 4 31B dense as teacher model
-#   D-09: vLLM --tool-call-parser gemma4
 
 # ─── Teacher Model ──────────────────────────────────────────────────────────
 # LiteLLM provider prefix tells sdg_hub's LLMChatBlock to route API calls
 # to the vLLM OpenAI-compatible endpoint.
 #
-# model must be the MaaS gateway's actual served_model_name, not the base
-# model's own name -- confirmed live via vLLM's own startup log
-# (non-default args: served_model_name: ['redhataigemma-4-31b-it',
-# 'publishers/models/models/redhataigemma-4-31b-it']) and a direct working
-# chat/completions call. The original 'google/gemma-4-31B-it' value was the
-# pre-deployment planning assumption and 404s against the live endpoint --
-# this is a separate path from Langflow's own agent/provider config (set
-# correctly via the UI), since generate_questions/score_* LLMChatBlocks call
-# the model directly via LiteLLM, bypassing Langflow entirely.
+# model must be your serving endpoint's actual served_model_name, not
+# necessarily the base model's own name -- check your vLLM startup log's
+# served_model_name value and test with a direct chat/completions call if
+# this 404s. This is a separate path from Langflow's own agent/provider
+# config (set inside Langflow itself), since generate_questions/score_*
+# LLMChatBlocks call the model directly via LiteLLM, bypassing Langflow
+# entirely.
 
 model_config:
   model: hosted_vllm/redhataigemma-4-31b-it

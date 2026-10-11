@@ -1,10 +1,9 @@
 """Tests for the tool-coverage rejection-sampling retry loop in
 run-generation.py's _run_generation(), including the EmptyDatasetError
-handling added after a live failure (04-LEARNINGS.md, 2026-10-09): sdg_hub's
-own quality filters can legitimately zero out an entire generation attempt,
-and flow.generate() raises EmptyDatasetError rather than returning an empty
-result -- the retry loop must treat that as "zero survivors this attempt,"
-not crash the whole tier.
+handling needed because sdg_hub's own quality filters can legitimately
+zero out an entire generation attempt, and flow.generate() raises
+EmptyDatasetError rather than returning an empty result -- the retry loop
+must treat that as "zero survivors this attempt," not crash the whole tier.
 
 Loaded via importlib because the module filename has a hyphen
 (run-generation.py), matching this repo's `python -m sdg.scripts.run-generation`

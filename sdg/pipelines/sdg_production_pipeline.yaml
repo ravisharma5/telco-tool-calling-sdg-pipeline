@@ -1,6 +1,6 @@
 # PIPELINE DEFINITION
 # Name: sdg-production-pipeline
-# Description: Generate telecom tool-calling training examples per tier (tool-coverage gated, one artifact per tier), report coverage, and run three-stage evaluation + OSFT delivery. See .planning/phases/04-sdg-pipeline-and-dataset-production/04-LEARNINGS.md for the rejection-sampling and per-tier-split design rationale.
+# Description: Generate telecom tool-calling training examples per tier (tool-coverage gated, one artifact per tier), report coverage, and run three-stage evaluation + OSFT delivery.
 # Inputs:
 #    client_id: str [Default: 'sdg-pipeline']
 #    gateway_url: str [Default: 'https://mcp-gateway.example.com/mcp']
@@ -376,8 +376,7 @@ deploymentSpec:
 pipelineInfo:
   description: Generate telecom tool-calling training examples per tier (tool-coverage
     gated, one artifact per tier), report coverage, and run three-stage evaluation
-    + OSFT delivery. See .planning/phases/04-sdg-pipeline-and-dataset-production/04-LEARNINGS.md
-    for the rejection-sampling and per-tier-split design rationale.
+    + OSFT delivery.
   name: sdg-production-pipeline
 root:
   dag:

@@ -5,12 +5,12 @@ Converts sdg_hub pipeline output (tool-calling traces as dicts) into
 Training Hub's OSFT-compatible JSONL format with proper messages arrays,
 tool_calls, and tool_call_id threading.
 
-Supports both single-turn and multi-turn trajectory formats (D-20).
-Prefers original tool_call_ids from the teacher model's trace when
-available, falling back to synthetic UUIDs only if absent.
+Supports both single-turn and multi-turn trajectory formats. Prefers
+original tool_call_ids from the teacher model's trace when available,
+falling back to synthetic UUIDs only if absent.
 
 OSFT JSONL schema is sourced from Training Hub's documented
-messages/tool_calls/tool_call_id structure (D-18).
+messages/tool_calls/tool_call_id structure.
 
 Usage:
     python -m sdg.scripts.serialize_osft \\

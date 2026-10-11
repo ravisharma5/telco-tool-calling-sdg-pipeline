@@ -2,22 +2,23 @@
 """Pass raw generation output through column mapping, automatic OSFT schema
 validation, and dual-format serialization.
 
-Per amended D-04, OSFT validation runs as an unconditional automatic call
-to sdg.lib.osft_validation.validate_osft_line before any output is treated
-as final. This is NOT a separate manual step -- it is part of this script's
+OSFT validation runs as an unconditional automatic call to
+sdg.lib.osft_validation.validate_osft_line before any output is treated as
+final. This is NOT a separate manual step -- it is part of this script's
 normal execution path.
 
-D-02's planned "mcp_distillation_evaluation flow for three-stage
-verification" does not exist in sdg_hub==0.9.4 (confirmed live, 2026-10-10 --
-see _run_evaluation_flow()'s docstring for the full finding). The three
-verification stages it was meant to add are already covered upstream, inside
-run-generation.py's training flow and tool-coverage gate, so this script now:
+sdg_hub (0.9.4) doesn't actually ship a dedicated "evaluation flow" for
+three-stage verification the way early design docs for this project
+assumed -- see _run_evaluation_flow()'s docstring for the full story. The
+three verification stages it was meant to add are already covered upstream,
+inside run-generation.py's training flow and tool-coverage gate, so this
+script now:
   - Loads each tier's raw JSONL as-is (already quality-filtered upstream)
   - Applies an explicit COLUMN_MAP to bridge sdg_hub output columns to
     the serializer's expected input keys (fails hard on missing required keys)
   - Runs OSFT schema validation on every serialized row (unconditionally)
   - Produces both single-turn and multi-turn OSFT JSONL via the serializer
-    (D-20: both formats delivered so Farbod's team decides what to train on)
+    (both formats delivered so the training team decides what to train on)
 
 No flow config/model to load anymore (no flow is called here) -- removed the
 --config flag and its YAML-loading machinery, which became dead code once
@@ -26,12 +27,6 @@ _run_evaluation_flow() stopped calling a flow.
 Usage:
     python -m sdg.scripts.run-evaluation
     python -m sdg.scripts.run-evaluation --input-dir sdg/data/raw/ --output-dir sdg/data/filtered/
-
-References:
-    D-02:  mcp_distillation_evaluation flow for three-stage verification --
-           superseded, see _run_evaluation_flow()'s docstring
-    D-04 (amended): OSFT validation as automatic Python call
-    D-20:  Both single-turn and multi-turn OSFT JSONL produced
 """
 from __future__ import annotations
 
@@ -44,12 +39,12 @@ from pathlib import Path
 # OSFT serializer -- UNDERSCORE filename, proper package import
 from sdg.scripts.serialize_osft import serialize_single_turn, serialize_multi_turn
 
-# OSFT validation -- library module, per amended D-04
+# OSFT validation -- library module
 from sdg.lib.osft_validation import validate_osft_line, validate_osft_file
 
 # Tool-trace column name -- same constant tool_coverage_report.py and the
-# rejection-sampling gate already rely on, confirmed empirically against
-# real output. Reused here (rather than re-guessing) for COLUMN_MAP below.
+# rejection-sampling gate already rely on. Reused here (rather than
+# re-guessing) for COLUMN_MAP below.
 from sdg.lib.trace_utils import DEFAULT_TRACE_COLUMN
 
 logger = logging.getLogger(__name__)
@@ -60,11 +55,11 @@ logger = logging.getLogger(__name__)
 # sdg_hub's 22-block training flow produces output columns that differ from
 # the serializer's expected input keys.  This mapping bridges the gap.
 #
-# Real sdg_hub output columns (confirmed empirically against production
-# output, 2026-10-10 -- the "agent_text"/"response_text"/"tool_trace"/
-# "agent_tool_trace" guesses below, from early RESEARCH.md-era notes, never
-# actually matched anything and went uncaught because this code path was
-# never exercised by a run that survived long enough to reach it until then):
+# Real sdg_hub output columns (confirmed against actual production output --
+# the "agent_text"/"response_text"/"tool_trace"/"agent_tool_trace" guesses
+# below, from early research notes, never actually matched anything and went
+# uncaught because this code path was never exercised by a run that survived
+# long enough to reach it until later):
 #   - "question"                      -> serializer "question"   (exact match)
 #   - "extract_agent_text_text"       -> serializer "answer"     (AgentResponseExtractorBlock's extract_text=True output; {block_name}_text convention)
 #   - DEFAULT_TRACE_COLUMN            -> serializer "tool_trace" (same constant tool_coverage_report.py and the rejection-sampling gate rely on, not re-guessed here)
@@ -182,21 +177,18 @@ def _run_evaluation_flow(
     """Pass a raw generation JSONL file through to the filtered-output stage.
 
     Originally called a sdg_hub "evaluation flow" (format/execution/semantic
-    three-stage verification) here. Confirmed live (2026-10-10, first time
-    this stage actually ran against real production data): no flow named
-    "MCP Server Distillation Evaluation" exists in sdg_hub==0.9.4's registry
-    -- that was a design-time assumption from early research that never
-    matched the real package. The only registered evaluation-category flow
-    (id `eager-path-837`, name "Agent Tool-Use Evaluation",
+    three-stage verification) here, based on early design notes. Turns out
+    no flow named "MCP Server Distillation Evaluation" exists in
+    sdg_hub==0.9.4's registry -- that was a design-time assumption that
+    never matched the real package. The only registered evaluation-category
+    flow (id `eager-path-837`, name "Agent Tool-Use Evaluation",
     flows/evaluation/mcp_eval_benchmark/model_evaluation/flow.yaml) is a
     different tool entirely: it scores a model's trace *against an
-    independent expert/gold-standard trace*
-    (required columns: question, expert_answer_truncated,
-    expert_trace_formatted, model_answer, model_trace_formatted) -- we have
-    no such reference dataset, and it would need a `.generate()` call
-    (confirmed via get_dataset_requirements()/dir(flow): no Flow in this
-    package exposes `.evaluate()` at all, every flow's entrypoint is
-    `.generate()`).
+    independent expert/gold-standard trace* (required columns: question,
+    expert_answer_truncated, expert_trace_formatted, model_answer,
+    model_trace_formatted) -- there's no such reference dataset here, and it
+    would need a different call shape anyway: no Flow in this package
+    exposes `.evaluate()` at all, every flow's entrypoint is `.generate()`.
 
     In practice the three stages this was meant to add are already covered
     upstream, inside run-generation.py's training flow and the tool-coverage
@@ -210,8 +202,8 @@ def _run_evaluation_flow(
       3. Semantic check: score_question_quality / score_response_quality
          (StreamingLLMChatBlock judges) plus their ColumnValueFilterBlock
          gates already dropped rows below the configured quality thresholds,
-         and the tool-coverage rejection-sampling gate (04-LEARNINGS.md,
-         2026-10-09) additionally verifies every intended tool was called.
+         and the tool-coverage rejection-sampling gate on top of that
+         additionally verifies every intended tool was called.
 
     So this function is now a pass-through (load rows, write them to
     output_dir unchanged) rather than a second quality-filtering pass --
@@ -294,11 +286,11 @@ def _validate_and_serialize(
 ) -> dict:
     """Run OSFT validation and produce dual-format delivery files.
 
-    Per amended D-04, OSFT validation runs unconditionally on every
-    serialized row before any output is treated as final.
+    OSFT validation runs unconditionally on every serialized row before any
+    output is treated as final.
 
-    Produces both single-turn and multi-turn OSFT JSONL in delivery_dir
-    (D-20: both formats delivered so Farbod's team decides what to train on).
+    Produces both single-turn and multi-turn OSFT JSONL in delivery_dir --
+    both formats delivered so the training team decides what to train on.
 
     Args:
         mapped_rows: List of column-mapped dicts with serializer keys.
@@ -309,7 +301,7 @@ def _validate_and_serialize(
     """
     delivery_dir.mkdir(parents=True, exist_ok=True)
 
-    # OSFT validation (per amended D-04 -- unconditional, automatic)
+    # OSFT validation -- unconditional, automatic
     validated_rows = []
     osft_errors = []
     for i, row in enumerate(mapped_rows):
@@ -334,7 +326,7 @@ def _validate_and_serialize(
     if osft_errors:
         logger.warning("OSFT validation dropped %d rows", len(osft_errors))
 
-    # Serialize validated rows to delivery files (D-20: both formats)
+    # Serialize validated rows to delivery files (both formats)
     single_turn_path = delivery_dir / "single-turn.jsonl"
     multi_turn_path = delivery_dir / "multi-turn.jsonl"
 
@@ -397,8 +389,8 @@ def build_parser() -> argparse.ArgumentParser:
     """Build the CLI argument parser."""
     parser = argparse.ArgumentParser(
         description=(
-            "Column-map raw generation output, run automatic OSFT validation "
-            "(D-04), and produce dual-format delivery JSONL."
+            "Column-map raw generation output, run automatic OSFT validation, "
+            "and produce dual-format delivery JSONL."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -479,9 +471,9 @@ def main(argv: list[str] | None = None) -> int:
 
     logger.info("Column mapping complete: %d rows mapped", len(mapped_rows))
 
-    # Step 3: OSFT validation and dual-format serialization
-    # Per amended D-04 -- unconditional, automatic, part of normal execution
-    logger.info("=== Step 3: OSFT Validation & Serialization (D-04, D-20) ===")
+    # Step 3: OSFT validation and dual-format serialization -- unconditional,
+    # automatic, part of normal execution
+    logger.info("=== Step 3: OSFT Validation & Serialization ===")
     stats = _validate_and_serialize(mapped_rows, delivery_dir)
 
     # Summary

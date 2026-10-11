@@ -10,23 +10,18 @@ placeholders (e.g. ${VLLM_API_KEY}, ${LANGFLOW_API_KEY}) that
 yaml.safe_load() leaves as literal strings.
 
 Usage:
-    # Dry-run (10 examples for format validation -- D-19 gate)
+    # Dry-run -- a handful of examples, enough to validate format before a
+    # full run
     python -m sdg.scripts.run-generation --dry-run
 
-    # Production run (all tiers, 8,500-14,000 examples)
+    # Full run (all tiers)
     python -m sdg.scripts.run-generation
 
-    # Resume a partial production run
+    # Resume a partial run
     python -m sdg.scripts.run-generation --resume
 
     # Limit to specific tiers
     python -m sdg.scripts.run-generation --tiers single_tool,parallel
-
-References:
-    D-02:  mcp_distillation_training flow
-    D-19:  Dry-run gate with Farbod's team
-    SDG-01: Teacher model generates tool-calling examples
-    SDG-02: Curriculum progression across 5 tiers
 """
 from __future__ import annotations
 
@@ -52,8 +47,8 @@ try:
     from sdg.lib.streaming_llm_chat_block import patch_llm_chat_block_for_streaming
 
     # Swap every LLMChatBlock in any loaded flow for a streaming-aware one --
-    # see streaming_llm_chat_block.py for why (AWS ELB idle-connection
-    # timeout on long non-streaming generations, confirmed live). Must run
+    # see streaming_llm_chat_block.py for why (works around a load balancer's
+    # idle-connection timeout on long non-streaming generations). Must run
     # before FlowRegistry.discover_flows()/Flow.from_yaml() are called below.
     patch_llm_chat_block_for_streaming()
 except ImportError:
@@ -293,16 +288,13 @@ def _load_seed_dataframe(seeds_path: Path, tiers: list[str] | None = None):
     return records
 
 
-# Default max_concurrency for flow.generate() calls. Raised from the
-# fully-serialized value (1) used during the 2026-10-09 dry-run and the
-# first tool-coverage-gated KFP run -- that run's single_tool tier alone
-# took ~5 hours for one attempt plus coverage-gate retries, which multiplies
-# total runtime by up to MAX_ATTEMPTS (3) per scenario needing a resample.
-# Confirmed live during the 504 investigation that concurrency=3 was NOT
-# what caused those timeouts (streaming was -- see streaming_llm_chat_block.py
-# and the comment at the call site below); this value is being raised again
-# now that the actual timeout mechanism is fixed, with the expectation that
-# it should be safe. Watch the first few tiers/attempts after raising this
+# Default max_concurrency for flow.generate() calls. A fully-serialized
+# value of 1 makes the tool-coverage gate's resampling very slow -- a single
+# tier can take hours once you add retries on top of generation. The 504s
+# that originally motivated serializing requests were actually caused by a
+# non-streaming connection timing out, not by concurrent requests (see
+# streaming_llm_chat_block.py) -- now that's fixed, raising concurrency back
+# up should be safe. Watch the first few tiers/attempts after raising this
 # for new failure modes (vLLM queueing/backpressure, Langflow agent
 # concurrency limits) that a request-level timeout fix wouldn't address.
 GENERATION_MAX_CONCURRENCY = 4
@@ -410,24 +402,23 @@ def _run_generation(
         tier_name, len(seeds),
     )
 
-    # Tool-coverage rejection-sampling gate (04-LEARNINGS.md, 2026-10-09
-    # decision): the flow's own quality filters (question-quality,
-    # response-completeness) score narrative quality, not whether the agent
-    # actually exercised the tools a hand-curated scenario intended. The
-    # 2026-10-09 dry-run showed Gemma 4 defaulting to a "list alarms, open a
-    # ticket" pattern and skipping harder tools (TMF628 performance jobs,
+    # Tool-coverage rejection-sampling gate: the flow's own quality filters
+    # (question-quality, response-completeness) score narrative quality, not
+    # whether the agent actually exercised the tools a hand-curated scenario
+    # intended. We saw the teacher model default to a "list alarms, open a
+    # ticket" pattern and skip harder tools (performance-correlation jobs,
     # interface/BGP diagnostics) even when a scenario's tool_subset called
-    # for them -- a gap self-distillation's existing filters cannot catch,
-    # since they never compare the trace against intended_tools at all.
-    # For scenarios carrying an intended_tools passthrough column (every
-    # hand-curated seed, via materialize_seeds.py), resample up to
-    # MAX_COVERAGE_RETRIES extra times and only accept a trajectory that
-    # actually called every intended tool; after the last attempt, keep a
-    # record of anything that still didn't pass as a fallback signal for
-    # 04-LEARNINGS.md fix (2) (stronger external teacher for that scenario),
-    # not as training data. Organic seeds with no intended_tools (no ground
-    # truth to check) pass on the first attempt, same as before this gate
-    # existed -- see row_passes_tool_coverage()'s docstring.
+    # for them -- a gap the existing filters can't catch, since they never
+    # compare the trace against intended_tools at all. For scenarios
+    # carrying an intended_tools passthrough column (every hand-curated
+    # seed, via materialize_seeds.py), resample up to MAX_COVERAGE_RETRIES
+    # extra times and only accept a trajectory that actually called every
+    # intended tool. After the last attempt, keep a record of anything that
+    # still didn't pass -- a candidate for a stronger teacher model on that
+    # specific scenario, not training data as-is. Organic seeds with no
+    # intended_tools (no ground truth to check) pass on the first attempt,
+    # same as before this gate existed -- see row_passes_tool_coverage()'s
+    # docstring.
     MAX_COVERAGE_RETRIES = 2
     MAX_ATTEMPTS = MAX_COVERAGE_RETRIES + 1
 
@@ -458,9 +449,9 @@ def _run_generation(
         except EmptyDatasetError:
             # sdg_hub's own quality filters (question-quality, response-
             # completeness) can legitimately zero out an entire attempt --
-            # confirmed live: a coverage-gate resample of a single seed
-            # (multiplied to 20 rows by multiply_tool_rows) had all 20
-            # fail filter_incomplete_responses, and flow.generate() raises
+            # we saw a coverage-gate resample of a single seed (multiplied
+            # to 20 rows by multiply_tool_rows) where all 20 failed
+            # filter_incomplete_responses, and flow.generate() raises
             # EmptyDatasetError rather than returning an empty result.
             # Within this retry loop that's just "this attempt produced
             # nothing," not a fatal error -- treat it as zero rows so the
@@ -493,8 +484,8 @@ def _run_generation(
         logger.warning(
             "Tier '%s': %d scenario(s) never produced a trajectory covering all "
             "intended_tools after %d attempts: %s -- excluded from training output, "
-            "kept in %s_coverage_failed.jsonl. See 04-LEARNINGS.md fix (2) "
-            "(stronger external teacher) as the documented fallback.",
+            "kept in %s_coverage_failed.jsonl as a candidate for a stronger "
+            "teacher model on that specific scenario.",
             tier_name, len(remaining), MAX_ATTEMPTS, sorted(remaining.keys()), tier_name,
         )
 
@@ -562,7 +553,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Limit to 10 examples for format validation (D-19 gate)",
+        help="Limit to a handful of examples for format validation before a full run",
     )
     parser.add_argument(
         "--gateway-url",
@@ -716,8 +707,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.dry_run:
         logger.info(
-            "Dry-run complete. Send output to Farbod's team for "
-            "OSFT format validation (D-19 gate)."
+            "Dry-run complete. Validate the OSFT format with your training "
+            "team before running at full volume."
         )
 
     return 0

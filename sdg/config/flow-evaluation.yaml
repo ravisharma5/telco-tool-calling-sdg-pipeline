@@ -14,19 +14,13 @@
 # use sdg/scripts/load_config.py to load these files with
 # os.path.expandvars() on string values before passing to sdg_hub.
 #
-# NOTE (D-04): OSFT schema validation is NOT a flow block. It runs
-# automatically in run-evaluation.py after this flow completes.
-# See 04-07-PLAN.md Task 1.
-#
-# References:
-#   D-02: mcp_distillation_evaluation flow for three-stage verification
-#   D-04 (amended): OSFT validation in run-evaluation.py, not as a flow block
-#   D-11: Semantic judge model choice (Claude's discretion -- defaults to same Gemma 4)
+# NOTE: OSFT schema validation is NOT a flow block. It runs automatically
+# in run-evaluation.py after this flow completes.
 
 # ─── Judge Model ────────────────────────────────────────────────────────────
-# The semantic judge reuses the same Gemma 4 instance as the teacher model
-# (D-11: judge model choice left to Claude's discretion; reusing the same
-# instance avoids deploying a second model and is sdg_hub's default behavior).
+# The semantic judge reuses the same Gemma 4 instance as the teacher model.
+# This avoids deploying a second model and is sdg_hub's default behavior --
+# swap in a stronger/different judge here if you want an independent check.
 
 model_config:
   model: hosted_vllm/google/gemma-4-31B-it

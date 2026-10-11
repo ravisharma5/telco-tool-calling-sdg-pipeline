@@ -106,7 +106,7 @@ def extract_tool_names(trace: list[dict]) -> list[str]:
 # extract_tool_trace=True on a block named "extract_agent_text" (the
 # "MCP Server Distillation" flow's naming convention: {block_name}_tool_trace,
 # matching the observed {block_name}_text pattern for extract_text=True).
-# Confirmed empirically against a completed real run (2026-10-09 dry-run).
+# Confirmed empirically against a completed real dry run of the flow.
 DEFAULT_TRACE_COLUMN = "extract_agent_text_tool_trace"
 
 
@@ -144,10 +144,10 @@ def row_passes_tool_coverage(row: dict, trace_column: str = DEFAULT_TRACE_COLUMN
     e.g. organic/LLM-generated scenarios outside the hand-curated set) pass
     by default; this gate only applies where materialize_seeds.py carried an
     intended_tools passthrough column from seed-scenarios.yaml's tool_subset.
-    Used by run-generation.py's rejection-sampling retry loop (see
-    04-LEARNINGS.md, 2026-10-09 decision: self-distillation's quality filters
-    score narrative quality, not tool-selection correctness, so this gate is
-    the mechanism that actually screens for telecom-domain tool judgment).
+    Used by run-generation.py's rejection-sampling retry loop: self-distillation's
+    quality filters score narrative quality, not tool-selection correctness, so
+    this gate is the mechanism that actually screens for telecom-domain tool
+    judgment.
     """
     intended = set(row.get("intended_tools") or [])
     if not intended:

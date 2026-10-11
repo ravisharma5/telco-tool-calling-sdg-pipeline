@@ -16,11 +16,6 @@ Usage (standalone CLI):
 Usage (importable):
     from sdg.scripts.materialize_seeds import materialize_tool_seeds
     count = materialize_tool_seeds(tools, "sdg/config/seed-scenarios.yaml", "output.jsonl")
-
-References:
-    D-02:  mcp_distillation_training flow expects structured seed input
-    D-12:  MCP Gateway tools available via tools/list
-    SDG-02: Curriculum ordering (single-tool to closed-loop)
 """
 from __future__ import annotations
 

@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # start-agent.sh -- Start Langflow agent wrapping MCP Gateway tools for sdg_hub
 #
-# Acquires a JWT token from the existing Keycloak instance (D-07: reuse Phase 3's
-# client-credentials flow, no new auth infrastructure) and starts a Langflow
-# instance configured to proxy MCP Gateway tools for sdg_hub's AgentBlock.
+# Acquires a JWT token from the existing Keycloak instance (reuses the same
+# client-credentials flow as the rest of the gateway stack, no new auth
+# infrastructure) and starts a Langflow instance configured to proxy MCP
+# Gateway tools for sdg_hub's AgentBlock.
 #
 # The Langflow flow must be pre-configured to:
 #   1. Use the MCP Gateway's tools/list endpoint to discover available tools
@@ -22,10 +23,11 @@
 #   CLIENT_SECRET   (required -- no default; set via env or k8s secret)
 #   LANGFLOW_PORT   7860
 #
-# References:
-#   - D-06: Pipeline runs on separate OpenShift AI (RHOAI) cluster
-#   - D-07: Reuse existing Keycloak client-credentials flow for cross-cluster auth
-#   - gateway/openshift/auth-policy.yaml: JWT issuer URL and auth requirements
+# The pipeline runs on a separate OpenShift AI (RHOAI) cluster from the MCP
+# Gateway, so it reuses the gateway's existing Keycloak client-credentials
+# flow for cross-cluster auth rather than standing up new infrastructure --
+# see gateway/openshift/auth-policy.yaml for the JWT issuer URL and auth
+# requirements.
 #
 # Requires: bash 4+, curl, jq, python3, langflow
 

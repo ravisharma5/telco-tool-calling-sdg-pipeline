@@ -6,19 +6,19 @@ fields, and valid JSON function arguments.
 
 Also provides validate_tool_output_against_schema, a separate check that a
 tool's *content* -- not just the OSFT envelope around it -- actually
-conforms to the tool's documented OpenAPI response schema. Added after
-Phase 4 found Prism's dynamic mock mode fabricating wrong response
-*structure* (garbled property names, missing required objects, flipped
-discriminator types) for schemas with oneOf/discriminator polymorphism --
-syntactically valid JSON that was still a lie about the API contract.
+conforms to the tool's documented OpenAPI response schema. Added after we
+found a mock backend's dynamic mode fabricating wrong response *structure*
+(garbled property names, missing required objects, flipped discriminator
+types) for schemas with oneOf/discriminator polymorphism -- syntactically
+valid JSON that was still a lie about the API contract.
 validate_osft_line/validate_osft_file would not catch this: they validate
 the envelope (roles, tool_call_id threading), not whether tool content is
 true to the tool it claims to come from. Execution-verified SDG is only
 meaningful if this also holds, so run it before accepting a trajectory.
 
-Per amended D-04, these functions are imported by run-evaluation.py
-(Plan 07) and called automatically after the eval flow completes --
-this is a library module, not a standalone script.
+These functions are imported by run-evaluation.py and called automatically
+after generation completes -- this is a library module, not a standalone
+script.
 """
 from __future__ import annotations
 
@@ -36,8 +36,8 @@ _VALID_ROLES = {"system", "user", "assistant", "tool"}
 # components.schemas) for the tool's *response* body. Only tools that have
 # been verified end-to-end against a live call are listed here -- do not
 # guess a mapping for an unverified tool; add it once you've confirmed the
-# real response shape, the same way camararetrieve_location was confirmed
-# during Phase 4 (see docs/blog-sdg-pipeline-learnings.md).
+# real response shape against a live call, the same way
+# camararetrieve_location was confirmed.
 TOOL_RESPONSE_SCHEMAS: dict[str, tuple[str, str]] = {
     "camararetrieve_location": ("mcp/camara/specs/camara_location_retrieval.yaml", "Location"),
 }

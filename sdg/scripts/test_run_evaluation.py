@@ -1,9 +1,8 @@
-"""Tests for run-evaluation.py's _run_evaluation_flow(), rewritten
-2026-10-10 as a pass-through (see its docstring): sdg_hub==0.9.4 has no
-"MCP Server Distillation Evaluation" flow and no Flow.evaluate() method at
-all -- confirmed live, the first time this stage ran against real production
-data. Quality filtering already happens upstream in run-generation.py, so
-this stage now just loads and re-writes the raw rows unchanged.
+"""Tests for run-evaluation.py's _run_evaluation_flow(), which is a
+pass-through (see its docstring): sdg_hub==0.9.4 has no "MCP Server
+Distillation Evaluation" flow and no Flow.evaluate() method at all. Quality
+filtering already happens upstream in run-generation.py, so this stage just
+loads and re-writes the raw rows unchanged.
 
 Loaded via importlib because the module filename has a hyphen
 (run-evaluation.py), matching this repo's `python -m sdg.scripts.run-evaluation`
@@ -56,12 +55,10 @@ def test_pass_through_returns_empty_list_for_empty_file(tmp_path):
 
 
 def test_map_columns_resolves_real_sdg_hub_output_column_names():
-    """Regression test for the 2026-10-10 finding: COLUMN_MAP's original
-    guessed source names (agent_text, response_text, tool_trace,
-    agent_tool_trace) never matched real sdg_hub output -- confirmed live
-    the first time a run survived long enough to reach this code path. The
-    real columns are extract_agent_text_text (-> answer) and
-    DEFAULT_TRACE_COLUMN (-> tool_trace)."""
+    """Regression test: COLUMN_MAP's original guessed source names
+    (agent_text, response_text, tool_trace, agent_tool_trace) never matched
+    real sdg_hub output. The real columns are extract_agent_text_text
+    (-> answer) and DEFAULT_TRACE_COLUMN (-> tool_trace)."""
     row = {
         "question": "What devices are configured?",
         "extract_agent_text_text": "No devices configured.",
