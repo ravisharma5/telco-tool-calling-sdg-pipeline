@@ -172,24 +172,20 @@ A NOC engineer pulls interface detail while correlating an alarm, checks a track
 
 ### What this means if you're fine-tuning an SLM for telecom
 
-I tested this specific gap against a frontier-class hosted model (Gemini) to
-rule out "the model just isn't strong enough." It had the identical default
-gap — same tools skipped, same pattern. The fix, for both models, was a
-missing instruction in the agent's system prompt, not a bigger model. (Full
-story in "The biggest one" under "What I learned," further down.)
+I tested this specific gap against a frontier model (Gemini) to rule out "the model just isn't strong enough." It had the identical default gap and I saw same tools skipped with same pattern. The fix, for both models, was a missing instruction in the agent's system prompt, not a bigger model. (Full story in "The biggest one" under "What I learned," further down.)
 
 I had assumed a frontier model would already know to correlate before escalating, and to pull the diagnostic that matches the fault. It didn't. That habit is scarce in general pretraining. I wouldn't try a bigger base model next.
 
 - This isn't a capacity problem. A 31B open model and a frontier hosted
   model made the identical mistake by default. Telecom NOC escalation
-  convention — when to correlate before you escalate, which diagnostic to
-  pull for which fault type — just isn't common enough in general training
+  convention like when to correlate before you escalate, which diagnostic to
+  pull for which fault type is just isn't common enough in general training
   data for *any* general-purpose model to reproduce it reliably out of the
   box, regardless of scale.
 - A system prompt fix is only as durable as every integration that
   remembers to include it, correctly, forever. That's a real risk for an
   SLM specifically, because the whole reason to choose an SLM over a
-  frontier model is usually to deploy it cheaply and widely — on-prem, at
+  frontier model is usually to deploy it cheaply and widely on-prem, at
   the edge, across many tools and teams. The more places a model gets
   embedded, the less realistic it is that every integration carries the
   exact right operating instructions. A frontier model used behind one
@@ -197,7 +193,7 @@ I had assumed a frontier model would already know to correlate before escalating
   way.
 - Fine-tuning moves the fix from "something every deployment has to get
   right" to "something the model already does." For an SLM that's going to
-  be redeployed across many telecom workflows, that's not a nice-to-have —
+  be redeployed across many telecom workflows, that's not a nice-to-have, 
   it's the only way the fix actually holds everywhere it needs to.
 
 So the practical case for this pipeline isn't "generate more examples." It's
