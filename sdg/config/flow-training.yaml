@@ -1,0 +1,100 @@
+# sdg_hub MCP Server Distillation Training Flow Overrides
+# ========================================================
+#
+# FLOW CONFIGURATION
+# ------------------
+# Overrides the default flow.yaml from sdg_hub's mcp_distillation_training
+# example flow. Configures the Gemma 4 31B teacher model (via vLLM) and
+# the Langflow agent (wrapping MCP Gateway tools) for the OTel 2.5 SDG
+# pipeline.
+#
+# ENV-VAR INTERPOLATION CONVENTION
+# ---------------------------------
+# Values like ${VLLM_API_KEY} are NOT expanded by yaml.safe_load().
+# The pipeline scripts (run-generation.py, run-evaluation.py) and notebooks
+# use sdg/scripts/load_config.py to load these files with
+# os.path.expandvars() on string values before passing to sdg_hub.
+# Alternatively, set the env vars and the scripts handle interpolation
+# at load time.
+#
+# Without this step, yaml.safe_load() returns the literal string
+# "${VLLM_API_KEY}" which will fail at runtime.
+#
+# References:
+#   D-01: sdg_hub (Red Hat AI Innovation Team) as SDG framework
+#   D-02: mcp_distillation_training flow for generation
+#   D-08: Gemma 4 31B dense as teacher model
+#   D-09: vLLM --tool-call-parser gemma4
+
+# ─── Teacher Model ──────────────────────────────────────────────────────────
+# LiteLLM provider prefix tells sdg_hub's LLMChatBlock to route API calls
+# to the vLLM OpenAI-compatible endpoint.
+#
+# model must be the MaaS gateway's actual served_model_name, not the base
+# model's own name -- confirmed live via vLLM's own startup log
+# (non-default args: served_model_name: ['redhataigemma-4-31b-it',
+# 'publishers/models/models/redhataigemma-4-31b-it']) and a direct working
+# chat/completions call. The original 'google/gemma-4-31B-it' value was the
+# pre-deployment planning assumption and 404s against the live endpoint --
+# this is a separate path from Langflow's own agent/provider config (set
+# correctly via the UI), since generate_questions/score_* LLMChatBlocks call
+# the model directly via LiteLLM, bypassing Langflow entirely.
+
+model_config:
+  model: hosted_vllm/redhataigemma-4-31b-it
+  api_key: "${VLLM_API_KEY}"
+  api_base: "${VLLM_API_BASE:-http://your-model-endpoint.example.com/v1}"
+  # History: this was capped at 1024 then 350 to try to dodge a 504 we
+  # were hitting on score_question_quality. Root cause turned out to be an
+  # AWS Classic ELB's idle-connection timeout -- non-streaming responses
+  # send zero bytes until the full completion is ready, and at vLLM's slow
+  # live throughput (10-37 tok/s) that exceeded the ELB's idle window
+  # regardless of max_tokens (confirmed: even 350 tokens still 504'd).
+  # Real fix was sdg/lib/streaming_llm_chat_block.py -- every LLMChatBlock
+  # now streams internally, so bytes flow within seconds of the first token
+  # and the ELB timeout no longer applies, independent of response length.
+  # max_tokens=350 then became actively harmful on its own: the quality-
+  # check prompt demands detailed reasoning before each of 6 rating tags,
+  # and 350 tokens truncates before any closing tag appears, so
+  # parse_quality_score's TagParserBlock finds nothing and the flow raises
+  # EmptyDatasetError. Raised back up to give full structured responses
+  # room to complete.
+  max_tokens: 2048
+
+# ─── Agent Framework ────────────────────────────────────────────────────────
+# sdg_hub's AgentBlock requires an agent framework (Langflow or LangGraph)
+# as an intermediary to the MCP Gateway. The agent handles tool selection,
+# parameter filling, and trace capture.
+
+agent_config:
+  agent_framework: langflow
+  agent_url: "${LANGFLOW_URL:-http://langflow.example.com:7860/api/v1/run/default}"
+  agent_api_key: "${LANGFLOW_API_KEY}"
+
+# ─── Runtime Parameters ─────────────────────────────────────────────────────
+# These override the flow's default block parameters for volume and diversity.
+#
+# multiply_tool_rows.num_samples: How many copies of each tool row to create
+#   before sampling (controls diversity via different random subsets).
+# sample_tools.num_samples: How many tools to include in each generated
+#   question (3-tool subsets create more complex scenarios).
+#
+# sample_tools.num_samples below is a fallback only -- run-generation.py's
+# _run_generation() overrides it per tier (production runs), derived from
+# the smallest tool_list size actually present in that tier's seeds, so
+# single_tool never over-samples and closed_loop can use up to 5. This
+# static value only applies if that per-tier computation is bypassed.
+
+runtime_params:
+  multiply_tool_rows:
+    num_samples: 20
+  sample_tools:
+    num_samples: 3
+
+# ─── Quality Thresholds ─────────────────────────────────────────────────────
+# These control the ColumnValueFilterBlock gates in the training flow.
+# Rows with quality below these thresholds are filtered out.
+
+quality_thresholds:
+  question_quality_min: good
+  response_quality_min: mostly complete
