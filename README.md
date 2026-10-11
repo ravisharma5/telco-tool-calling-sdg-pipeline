@@ -31,7 +31,6 @@ Two things worth knowing before you dive in:
 ## What you need
 
 ### MCP Gateway
-
 The gateway has to front the domain MCP servers. `sdg/config/seed-scenarios.yaml` assumes these are present:
 
 - TMF642 (alarms)
@@ -58,7 +57,7 @@ An OpenAI-compatible or a chat completions endpoint with function calling. I use
 
 ### Langflow
 
-Langflow is the agent that calls the tools. `sdg_hub`'s `AgentBlock` talks to it. The system prompt is stored in Langflow, which I didn't realize until a run did something no file in this repo could explain. See "What I learned". Paste `sdg/config/langflow-agent-system-prompt.md` into your Agent component's `system_prompt` field to start from the same prompt this pipeline used, including the fix described below.
+Langflow is the agent that calls the tools. `sdg_hub`'s `AgentBlock` talks to it. The system prompt is stored in Langflow. Paste `sdg/config/langflow-agent-system-prompt.md` into your Agent component's `system_prompt` field to start from the same prompt this pipeline used, including the fix described below.
 
 ## Deployment
 
