@@ -16,29 +16,32 @@ definition) for anyone who wants to run this on a cluster instead of locally
 
 ## What you need
 
-1. **An MCP Gateway fronting a full set of domain MCP servers, matching the
-   tool scope `sdg/config/seed-scenarios.yaml` expects**, if you want to use
-   the included curriculum as-is. Our scenarios were built against: TMF642
-   (alarms), TMF628 (performance/measurement jobs), TMF621 (trouble tickets),
-   NWDAF (network analytics), CAMARA (device location), and a device-layer
-   server (interfaces/BGP/show commands). `materialize_seeds.py` resolves
-   every `tool_subset` entry against your gateway's live `tools/list` and
-   **fails loudly** (not silently) if a named tool isn't found -- by design,
-   so a naming mismatch surfaces immediately rather than quietly producing
-   broken seeds. If you only have some of these domains, you'll need to trim
-   `seed-scenarios.yaml` down to the scenarios your tools actually cover
-   before running `materialize_seeds.py`, or point it at your own tool set
-   and author your own scenarios. This pipeline talks to the gateway over the
-   MCP Streamable HTTP transport with a JWT bearer token (`client_credentials`
-   grant against any OIDC provider, e.g. Keycloak).
-2. **A teacher model**, reachable as an OpenAI-compatible (or LiteLLM-supported)
-   chat completions endpoint with function-calling support. We used a
-   self-hosted Gemma 4 31B via vLLM; any model LiteLLM supports works --
-   including hosted APIs like Gemini (see note below).
-3. **A Langflow instance**, used as the agent runtime that actually drives
-   tool-calling (`sdg_hub`'s `AgentBlock` calls out to it). The agent's own
-   system prompt -- configured inside Langflow, not in this repo's config
-   files -- matters a lot; see "What we learned" below.
+First, an MCP Gateway in front of a full set of domain MCP servers. If you
+want to use the curriculum in `sdg/config/seed-scenarios.yaml` as-is, your
+gateway needs to cover the same ground ours did: TMF642 (alarms), TMF628
+(performance/measurement jobs), TMF621 (trouble tickets), NWDAF (network
+analytics), CAMARA (device location), and a device-layer server for
+interfaces/BGP/show commands. `materialize_seeds.py` resolves every
+`tool_subset` entry against your gateway's live `tools/list`, and it fails
+loudly, not silently, if a tool name doesn't resolve. That's deliberate: a
+naming mismatch should blow up immediately instead of quietly producing
+broken seeds you don't notice until three steps later. If you only have some
+of these domains, trim `seed-scenarios.yaml` down to what your tools
+actually cover, or write your own scenarios against your own tool set.
+Authentication is JWT over MCP Streamable HTTP, `client_credentials` grant
+against whatever OIDC provider you use (we used Keycloak).
+
+Second, a teacher model behind an OpenAI-compatible or LiteLLM-supported
+chat completions endpoint with function calling. We ran a self-hosted Gemma
+4 31B on vLLM; anything LiteLLM supports should work, including a hosted API
+like Gemini (more on that below).
+
+Third, a Langflow instance. This is the part people skip past and then get
+confused by later — Langflow is the agent runtime that actually drives
+tool-calling (`sdg_hub`'s `AgentBlock` calls out to it), and the agent's
+system prompt lives *inside Langflow*, not in any config file in this repo.
+That distinction matters more than it sounds like it should. See "What we
+learned" below.
 
 ## Quick start
 
@@ -97,71 +100,70 @@ mcp/camara/specs/camara_location_retrieval.yaml
 
 ## What we learned running this (read before you scale up)
 
-A few non-obvious things we found the hard way, in case they save you time:
+A handful of things cost us real time. Passing them on so they don't cost you the same.
 
-- **A teacher model's own `generate()`/`evaluate()` API may not match what you
-  expect from its docs.** We initially assumed a dedicated "evaluation" flow
-  existed in `sdg_hub` for three-stage verification; it didn't, for our
-  installed version. Quality filtering (format/execution/semantic) actually
-  happens inside the *training* flow's own blocks already. `run-evaluation.py`
-  reflects this -- it's a column-mapping + OSFT-validation + delivery step,
-  not a second generation pass.
+`sdg_hub`'s own API didn't match what we expected from its docs. We'd
+assumed there was a dedicated "evaluation" flow for three-stage verification
+(format, execution, semantic). There wasn't, at least not for the version we
+installed — that checking already happens inside the training flow's own
+blocks. So `run-evaluation.py` isn't a second generation pass; it's column
+mapping, OSFT validation, and delivery. Worth knowing before you go looking
+for a flow that doesn't exist.
 
-- **Streaming matters if your model endpoint sits behind a load balancer with
-  an idle-connection timeout.** Non-streaming completions send zero bytes
-  until the full response is ready; at slow decode speeds this can exceed a
-  LB's idle timeout and look like a flaky 504. `sdg/lib/streaming_llm_chat_block.py`
-  patches `sdg_hub`'s `LLMChatBlock` to stream internally -- apply it before
-  loading any flow if you hit mystery timeouts.
+If your model endpoint sits behind a load balancer with an idle-connection
+timeout, turn on streaming or you'll chase a ghost. Non-streaming completions
+send nothing back until the whole response is ready. At slow decode speeds
+that can outlast the LB's idle window, and it just looks like a random,
+unreproducible 504. `sdg/lib/streaming_llm_chat_block.py` patches `sdg_hub`'s
+`LLMChatBlock` to stream internally. Apply it before loading any flow if
+you're seeing mystery timeouts. It's probably this.
 
-- **A model can correctly call tools and still fail to produce a complete
-  workflow if it was never told to.** We saw our teacher model reliably call
-  2 of 5 tools a "closed loop" scenario needed (e.g. list an alarm, open a
-  ticket) and never touch the others (e.g. performance-correlation data),
-  even across resamples. The fix wasn't a better/different model -- it was
-  the Langflow agent's system prompt. Once we added an explicit operating
-  principle ("gather full diagnostic context before escalating; never act on
-  a single data point when correlating tools are available"), the *same*
-  model went from systematic failure to calling 4-5 of 5 tools correctly. If
-  you see a narrow, specific, reproducible tool-coverage gap, check the
-  agent's instructions before reaching for a bigger model.
+Here's the one that actually surprised us. A model can call tools correctly
+and still never produce a complete workflow, simply because nobody told it
+to. Our teacher model reliably called 2 of the 5 tools a "closed loop"
+scenario needed (list an alarm, open a ticket) and never touched the rest
+(performance-correlation data), even across resamples. We assumed that meant
+the model wasn't strong enough. It wasn't that. The actual fix was one
+missing instruction in the Langflow agent's system prompt: gather full
+diagnostic context before escalating, never act on one data point when
+correlating tools exist. With that sentence added, the same model went from
+systematic failure to 4 or 5 out of 5 tools. No model swap. So if you hit a
+narrow, specific, reproducible gap in what tools get called, check the
+agent's instructions before you reach for a bigger model.
 
-- **The tool-coverage gate matters.** `run-generation.py` includes a
-  rejection-sampling gate: for scenarios with a known `tool_subset` (your
-  hand-curated seed scenarios), it resamples up to 3 times if the generated
-  trajectory didn't call every intended tool, before giving up and recording
-  it as a coverage failure (written to a separate `*_coverage_failed.jsonl`
-  file, not silently dropped). `tool_coverage_report.py` gives you the
-  per-scenario and global breakdown -- which tools never got exercised at
-  all is often more informative than the raw example count.
+The tool-coverage gate in `run-generation.py` is doing real work, not just
+bookkeeping. For scenarios with a known `tool_subset`, it resamples up to 3
+times if a trajectory didn't call everything it was supposed to, and only
+then gives up and logs it as a coverage failure. That goes to its own
+`*_coverage_failed.jsonl` file rather than getting silently dropped. Run
+`tool_coverage_report.py` against your output when you're done. Which tools
+never got exercised at all usually tells you more than the raw example
+count.
 
-- **Throughput is bottlenecked by the agent-calling steps, not just
-  concurrency settings.** `sdg_hub`'s `LLMChatBlock` steps (question
-  generation, quality judging) respect `max_concurrency`; the `AgentBlock`
-  steps that actually drive tool-calling do not -- they run strictly
-  sequentially regardless of that setting, in our testing. Budget wall-clock
-  time accordingly: we measured roughly 2-3.5 hours per curriculum tier at
-  moderate volume with a single self-hosted model replica.
+Budget your time around the agent-calling steps, not the concurrency knobs.
+`sdg_hub`'s `LLMChatBlock` steps (question generation, quality judging)
+respect `max_concurrency`. The `AgentBlock` steps that actually do the
+tool-calling don't. In our testing they ran strictly sequentially no matter
+what we set. At moderate volume, with one self-hosted model replica, that
+worked out to roughly 2-3.5 hours per curriculum tier.
 
-### On using a hosted API (e.g. Gemini) instead of / alongside a self-hosted model
+### Using a hosted API (Gemini or similar) instead of a self-hosted model
 
-Two separate places configure "the model," and they do different jobs:
+There are two different places "the model" lives here, and they're easy to
+conflate. `sdg/config/flow-training.yaml`'s `model_config` controls
+`sdg_hub`'s own direct calls: question generation, quality judging. Swapping
+that to a hosted API is a one-line change (`gemini/<model-name>` plus an API
+key). But the thing that actually decides which tools get called is
+Langflow's Agent component, configured inside Langflow itself, not in
+anything this repo ships. If you want a hosted model making the tool-calling
+decisions, you have to point Langflow's agent at it directly. Changing
+`model_config` alone won't touch that behavior.
 
-- `sdg/config/flow-training.yaml`'s `model_config` controls `sdg_hub`'s own
-  direct LLM calls (question generation, quality judging) -- swapping this to
-  a LiteLLM-supported hosted API is a one-line config change
-  (`gemini/<model-name>` + an API key env var, for example).
-- **The agent's actual tool-calling behavior is driven by Langflow's Agent
-  component, configured inside Langflow itself** -- not by anything in this
-  repo's config files. If you want a hosted API to be the model actually
-  making tool-calling decisions, you need to point Langflow's agent at it
-  directly.
-
-If you're evaluating whether a stronger/different model actually helps,
-test it against your specific failure cases directly (real multi-turn tool
-execution against your live gateway) before committing to a pipeline-wide
-swap -- in our case the apparent "model is too weak" gap turned out to be a
-missing system-prompt instruction, not a model capability limit at all.
+And before you commit to a pipeline-wide model swap because generation feels
+weak: test the stronger model against your actual failing scenarios first,
+with real multi-turn tool execution against your live gateway. In our case
+the "the model is too weak" diagnosis was wrong. It was one missing sentence
+in a system prompt.
 
 ## Troubleshooting
 
