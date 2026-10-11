@@ -2,10 +2,7 @@
 
 A synthetic data generation machenism for telecom tool-calling training. The pipeline uses the Red Hat AI Innovation Team's [`sdg_hub`](https://github.com/Red-Hat-AI-Innovation-Team/sdg_hub) `MCP Server Distillation` flow.
 
-A teacher model explores an MCP server's tools, generates realistic
-NOC-style questions, executes real tool-calling trajectories against the
-live tools, and the results get filtered into OSFT-compatible JSONL
-(single-turn and multi-turn formats).
+A teacher model explores an MCP server's tools, generates realistic NOC-style questions, executes real tool-calling trajectories against the live tools, and the results get filtered into OSFT-compatible JSONL (single-turn and multi-turn formats).
 
 ## How it fits together
 
