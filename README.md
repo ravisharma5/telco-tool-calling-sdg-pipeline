@@ -168,35 +168,46 @@ A NOC engineer pulls interface detail while correlating an alarm, checks a track
 
 ### What this means if you're fine-tuning an SLM for telecom
 
-I tested this specific gap against a frontier model (Gemini) to rule out "the model just isn't strong enough." It had the identical default gap and I saw same tools skipped with same pattern. The fix, for both models, was a missing instruction in the agent's system prompt, not a bigger model. (Full story in "One missing prompt line" under "What I learned," further down.)
+I tested this specific gap against a frontier model (Gemini) to rule out "the model just isn't strong enough." It had the identical default gap, same tools skipped, same pattern. My first theory was a missing instruction in the agent's system prompt, not a bigger model — I tried that fix twice, against the real pipeline, and neither version held up. Full story in "One missing prompt line" under "What I learned," further down, but the short version: **this gap didn't respond to system-prompt engineering with either model.** Two different instructions, one scoped and one unconditional, both failed to close it — and the unconditional one broke three previously-reliable scenarios in other tiers while fixing nothing.
 
-I had assumed a frontier model would already know to correlate before escalating, and to pull the diagnostic that matches the fault. It didn't. That habit is scarce in general pretraining. I wouldn't try a bigger base model next.
+That's a more interesting result than "the fix worked," honestly. It means:
 
 - This isn't a capacity problem. A 31B open model and a frontier hosted
-  model made the identical mistake by default. Telecom NOC escalation
-  convention like when to correlate before you escalate, which diagnostic to
-  pull for which fault type is just isn't common enough in general training
-  data for *any* general-purpose model to reproduce it reliably out of the
-  box, regardless of scale.
-- A system prompt fix is only as durable as every integration that
-  remembers to include it, correctly, forever. That's a real risk for an
-  SLM specifically, because the whole reason to choose an SLM over a
-  frontier model is usually to deploy it cheaply and widely on-prem, at
-  the edge, across many tools and teams. The more places a model gets
-  embedded, the less realistic it is that every integration carries the
-  exact right operating instructions. A frontier model used behind one
-  carefully maintained chat interface doesn't have this problem the same
-  way.
+  model made the identical mistake by default, and neither could be
+  reliably talked out of it with agent instructions. Telecom NOC escalation
+  convention — when to correlate before you escalate, which diagnostic to
+  pull for which fault type — isn't common enough in general training data
+  for *any* general-purpose model to reproduce it reliably out of the box,
+  regardless of scale or prompting.
+- It's also not a prompting problem, at least not one I could solve. The
+  instruction either didn't fire reliably (sdg_hub's own question-generation
+  step doesn't consistently phrase investigative scenarios as investigative,
+  so a scoped instruction's precondition often never triggers) or, made
+  unconditional to force it to fire, actively taught the model to pad
+  simple, explicit-step tasks with tool calls nobody asked for.
+- A system prompt fix, even a working one, is only as durable as every
+  integration that remembers to include it, correctly, forever. That's a
+  real risk for an SLM specifically, because the whole reason to choose an
+  SLM over a frontier model is usually to deploy it cheaply and widely
+  on-prem, at the edge, across many tools and teams. The more places a
+  model gets embedded, the less realistic it is that every integration
+  carries the exact right operating instructions.
 - Fine-tuning moves the fix from "something every deployment has to get
-  right" to "something the model already does." For an SLM that's going to
-  be redeployed across many telecom workflows, that's not a nice-to-have, 
-  it's the only way the fix actually holds everywhere it needs to.
+  right" to "something the model already does." Given prompting didn't
+  close this gap on either model tested, fine-tuning (with training data
+  from a teacher that *can* do this reliably) looks like the actual next
+  step, not a nice-to-have.
 
-So the practical case for this pipeline isn't "generate more examples." It's
-narrower and more useful than that: generate examples that specifically
-target the handful of tools and workflows a given base model skips by
-default, verify that with a real coverage gate instead of assuming, and
-train on exactly that gap.
+So the practical case for this pipeline is: generate examples that
+specifically target the handful of tools and workflows a given base model
+skips by default, verify that with a real coverage gate instead of
+assuming, and — where the gap doesn't close with the current teacher, as
+happened here — swap in a stronger teacher for exactly those scenarios
+rather than trying to prompt your way out of it. That's the concrete ask:
+a stronger teacher (or multi-turn access to one) scoped to `closed_loop`'s
+TMF628/NWDAF performance-correlation workflow and the device-layer
+disambiguation gap (`telecomshow_interface_detail` vs. similar-sounding
+tools), not a general capacity upgrade across the board.
 
 ## Directory structure
 
@@ -229,17 +240,25 @@ I expected `sdg_hub` to ship an evaluation flow for format, execution, and seman
 
 A non-streaming completion stays quiet until the whole response is ready. Slow decode can outlast the balancer's idle timeout, and the symptom is a 504 that a retry doesn't reproduce. `sdg/lib/streaming_llm_chat_block.py` patches `sdg_hub`'s `LLMChatBlock` so it streams internally. Import that before you load a flow. When I chased random 504s, this was the cause.
 
-### One missing prompt line
+### One missing prompt line (that turned out not to be the fix)
 
-On closed-loop scenarios the teacher model called 2 of the 5 tools it was supposed to: list an alarm, open a ticket. It left the performance-correlation calls alone, including across resamples. I treated that as a weak model. The Langflow agent's system prompt had nothing telling it when to keep investigating versus act immediately, so I added this section to the Agent component's `system_prompt`:
+On closed-loop scenarios the teacher model called 2 of the 5 tools it was supposed to: list an alarm, open a ticket. It left the performance-correlation calls alone, including across resamples. My first theory was a missing instruction in the Langflow agent's system prompt — it had nothing telling it when to keep investigating versus act immediately. I validated this against a single, hand-picked, already-investigative question replayed through a live multi-turn loop against both Gemma 4 and Gemini: adding one line ("gather full diagnostic context before escalating, never act on one data point when correlating tools are available") took both models from 2/5 to 4-5/5 tools on that specific question. Looked like a clean win.
+
+It wasn't, once tested against the real pipeline instead of one replayed question. Two attempts:
+
+**Attempt 1 — scoped to tasks that imply investigation**, with an explicit carve-out for tasks that give exact steps (to protect `single_create_trouble_ticket`-style scenarios from picking up unneeded tool calls):
 
 > **Investigating network issues**
 > - When a task asks you to detect, correlate, diagnose, or investigate a problem (rather than listing the exact steps to take), check every diagnostic domain that could be relevant before you conclude or escalate — alarms, performance/analytics data, and device/interface-level details are often independent signals that corroborate or rule out each other. Do not stop at the first tool that returns a plausible signal (e.g. an alarm) if the task implies a broader investigation.
 > - When a task instead asks for a specific, explicit action or a defined sequence of steps, do exactly that — do not add investigative tool calls that were not implied by the task.
 
-The second bullet matters as much as the first. Every `single_tool`/`parallel`/`sequential`/`multi_turn` scenario in `seed-scenarios.yaml` already spells out the exact steps to take (`single_create_trouble_ticket`: "Create a trouble ticket for {category} issue" — one tool, no investigation implied). Only `closed_loop` scenarios are genuinely open-ended. An unconditional "always investigate before escalating" instruction would have taught the model to pad the explicit-step scenarios with unnecessary tool calls. Scoping it to tasks that imply investigation, with an explicit carve-out for tasks that don't, is what let the same model go from 2/5 to 4-5/5 tools on closed-loop without regressing the simpler tiers.
+Result: **0/3 closed_loop scenarios passed** — no better than no fix at all. Cause: sdg_hub's own question-generation step usually phrases even the "investigative" scenarios as direct two-step requests ("check alarms, open a ticket if you find any") rather than open-ended investigations, so the instruction's precondition rarely fired. The one scenario whose generated question *was* genuinely investigative still failed — the model called an unrelated tool (`telecomlist_devices`) instead of the intended `telecomshow_interfaces`/`telecomshow_interface_detail`, a tool-disambiguation miss the instruction doesn't address at all.
 
-If you're setting up your own Langflow agent, check `tool_coverage_report.py`'s per-scenario breakdown for which tools your teacher model skips by default before assuming you need a different model — it's cheaper to fix the prompt than to swap the teacher. The full prompt, ready to paste in, is at `sdg/config/langflow-agent-system-prompt.md`.
+**Attempt 2 — the unconditional version** (the exact line validated in the single-question test, no carve-out): also **0/3 closed_loop scenarios passed**. Zero improvement on the target problem. And regression-testing it against `single_tool` and `parallel` (previously 0 coverage failures in either tier) turned up **3 new failures**: `single_list_performance_jobs`, `parallel_analytics_and_interfaces`, `parallel_location_and_analytics` — scenarios with one or two explicit tools and no investigation implied, now padded with tool calls nobody asked for.
+
+I reverted the system prompt to Langflow's stock template. Neither version earned its complexity. The single-question replay test was real evidence, but it only tested "does this help when the question is already phrased investigatively" — it couldn't surface either sdg_hub's own question-phrasing inconsistency or the unconditional version's cost to unrelated scenarios, and both turned out to matter more than the original result suggested.
+
+If you're setting up your own Langflow agent: check `tool_coverage_report.py`'s per-scenario breakdown for which tools your teacher model skips by default, and don't assume a system-prompt tweak will close it before you've tested the *specific failing scenario* against the real pipeline — not a hand-picked replayed question. The stock prompt (no telecom-specific addition — it didn't survive testing) is at `sdg/config/langflow-agent-system-prompt.md`, with the full story linked from there.
 
 ### Coverage failures
 
@@ -255,7 +274,7 @@ For a scenario with a known `tool_subset`, `run-generation.py` resamples up to 3
 
 Tool choice happens in Langflow's Agent component, configured in Langflow. Changing `model_config` leaves that alone. To have a hosted model pick tools, point the Langflow agent at it.
 
-If a run looks weak, try the stronger model on the scenarios that are actually failing, with real multi-turn calls against the live gateway. A one-shot prompt hid this from me. I had the model down as too weak. The system prompt was missing a line.
+If a run looks weak, try the stronger model on the scenarios that are actually failing, with real multi-turn calls against the live gateway — not a one-shot check. I first suspected a system-prompt fix would be enough and it wasn't; see "One missing prompt line" for why that didn't hold up and what I'd actually try next for this specific gap.
 
 ### Why flow-training.yaml mentions LiteLLM
 
