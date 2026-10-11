@@ -58,7 +58,7 @@ An OpenAI-compatible or a chat completions endpoint with function calling. I use
 
 ### Langflow
 
-Langflow is the agent that calls the tools. `sdg_hub`'s `AgentBlock` talks to it. The system prompt is stored in Langflow, which I didn't realize until a run did something no file in this repo could explain. See "What I learned".
+Langflow is the agent that calls the tools. `sdg_hub`'s `AgentBlock` talks to it. The system prompt is stored in Langflow, which I didn't realize until a run did something no file in this repo could explain. See "What I learned". Paste `sdg/config/langflow-agent-system-prompt.md` into your Agent component's `system_prompt` field to start from the same prompt this pipeline used, including the fix described below.
 
 ## Deployment
 
@@ -203,7 +203,8 @@ train on exactly that gap.
 
 ```
 sdg/
-  config/        flow-training.yaml, flow-evaluation.yaml, seed-scenarios.yaml
+  config/        flow-training.yaml, flow-evaluation.yaml, seed-scenarios.yaml,
+                 langflow-agent-system-prompt.md
   lib/           osft_validation.py, trace_utils.py, streaming_llm_chat_block.py
   scripts/       run-generation.py, run-evaluation.py, materialize_seeds.py,
                  serialize_osft.py, tool_coverage_report.py, *.sh helpers
@@ -239,7 +240,7 @@ On closed-loop scenarios the teacher model called 2 of the 5 tools it was suppos
 
 The second bullet matters as much as the first. Every `single_tool`/`parallel`/`sequential`/`multi_turn` scenario in `seed-scenarios.yaml` already spells out the exact steps to take (`single_create_trouble_ticket`: "Create a trouble ticket for {category} issue" — one tool, no investigation implied). Only `closed_loop` scenarios are genuinely open-ended. An unconditional "always investigate before escalating" instruction would have taught the model to pad the explicit-step scenarios with unnecessary tool calls. Scoping it to tasks that imply investigation, with an explicit carve-out for tasks that don't, is what let the same model go from 2/5 to 4-5/5 tools on closed-loop without regressing the simpler tiers.
 
-If you're setting up your own Langflow agent, check `tool_coverage_report.py`'s per-scenario breakdown for which tools your teacher model skips by default before assuming you need a different model — it's cheaper to fix the prompt than to swap the teacher.
+If you're setting up your own Langflow agent, check `tool_coverage_report.py`'s per-scenario breakdown for which tools your teacher model skips by default before assuming you need a different model — it's cheaper to fix the prompt than to swap the teacher. The full prompt, ready to paste in, is at `sdg/config/langflow-agent-system-prompt.md`.
 
 ### Coverage failures
 
