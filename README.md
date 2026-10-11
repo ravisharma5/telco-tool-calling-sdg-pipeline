@@ -169,7 +169,7 @@ A NOC engineer pulls interface detail while correlating an alarm, checks a track
 
 ### What this means if you're fine-tuning an SLM for telecom
 
-I tested this specific gap against a frontier model (Gemini) to rule out "the model just isn't strong enough." It had the identical default gap and I saw same tools skipped with same pattern. The fix, for both models, was a missing instruction in the agent's system prompt, not a bigger model. (Full story in "The biggest one" under "What I learned," further down.)
+I tested this specific gap against a frontier model (Gemini) to rule out "the model just isn't strong enough." It had the identical default gap and I saw same tools skipped with same pattern. The fix, for both models, was a missing instruction in the agent's system prompt, not a bigger model. (Full story in "One missing prompt line" under "What I learned," further down.)
 
 I had assumed a frontier model would already know to correlate before escalating, and to pull the diagnostic that matches the fault. It didn't. That habit is scarce in general pretraining. I wouldn't try a bigger base model next.
 
@@ -231,11 +231,15 @@ A non-streaming completion stays quiet until the whole response is ready. Slow d
 
 ### One missing prompt line
 
-On closed-loop scenarios the teacher model called 2 of the 5 tools it was supposed to: list an alarm, open a ticket. It left the performance-correlation calls alone, including across resamples. I treated that as a weak model. The Langflow agent was missing this instruction:
+On closed-loop scenarios the teacher model called 2 of the 5 tools it was supposed to: list an alarm, open a ticket. It left the performance-correlation calls alone, including across resamples. I treated that as a weak model. The Langflow agent's system prompt had nothing telling it when to keep investigating versus act immediately, so I added this section to the Agent component's `system_prompt`:
 
-> Gather full diagnostic context before escalating. Never act on one data point when correlating tools are available.
+> **Investigating network issues**
+> - When a task asks you to detect, correlate, diagnose, or investigate a problem (rather than listing the exact steps to take), check every diagnostic domain that could be relevant before you conclude or escalate — alarms, performance/analytics data, and device/interface-level details are often independent signals that corroborate or rule out each other. Do not stop at the first tool that returns a plausible signal (e.g. an alarm) if the task implies a broader investigation.
+> - When a task instead asks for a specific, explicit action or a defined sequence of steps, do exactly that — do not add investigative tool calls that were not implied by the task.
 
-With that sentence, the same model hit 4 or 5 of the 5 tools. On a gap this narrow, I'd read the agent prompt before swapping models.
+The second bullet matters as much as the first. Every `single_tool`/`parallel`/`sequential`/`multi_turn` scenario in `seed-scenarios.yaml` already spells out the exact steps to take (`single_create_trouble_ticket`: "Create a trouble ticket for {category} issue" — one tool, no investigation implied). Only `closed_loop` scenarios are genuinely open-ended. An unconditional "always investigate before escalating" instruction would have taught the model to pad the explicit-step scenarios with unnecessary tool calls. Scoping it to tasks that imply investigation, with an explicit carve-out for tasks that don't, is what let the same model go from 2/5 to 4-5/5 tools on closed-loop without regressing the simpler tiers.
+
+If you're setting up your own Langflow agent, check `tool_coverage_report.py`'s per-scenario breakdown for which tools your teacher model skips by default before assuming you need a different model — it's cheaper to fix the prompt than to swap the teacher.
 
 ### Coverage failures
 
