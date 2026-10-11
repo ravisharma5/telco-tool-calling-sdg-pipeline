@@ -34,9 +34,10 @@ Two things worth knowing before you dive in:
 - The teacher model that `sdg/config/flow-training.yaml` configures and the
   model that actually makes tool-calling decisions **are not necessarily the
   same model**. See "Two different places the model lives" below.
-- No OpenShift AI required. The pipeline itself is plain Python. OpenShift
-  AI (or any Kubeflow Pipelines install) is one way to orchestrate it, not a
-  requirement. Both paths are documented below.
+- The pipeline itself is plain Python underneath. OpenShift AI / Kubeflow
+  Pipelines (Option A below) is how I actually ran this in production and
+  the path I'd recommend; a plain Python run (Option B) also works if you
+  just want to try it out first.
 
 ## What you need
 
@@ -75,50 +76,13 @@ Two things worth knowing before you dive in:
 
 Pick one. Both produce the same output.
 
-### Option A — plain Python, no cluster needed
+### Option A — OpenShift AI / Kubeflow Pipelines (recommended)
 
-Fastest way to get something running. Works on a laptop, a VM, anywhere
-with network access to your MCP Gateway and model endpoint.
-
-```bash
-pip install "sdg-hub==0.9.4" jsonschema pyyaml pandas requests
-
-export VLLM_API_KEY="..."          # or GEMINI_API_KEY, see note below
-export LANGFLOW_API_KEY="..."
-export CLIENT_SECRET="..."         # Keycloak/OIDC client secret for the MCP gateway
-export VLLM_API_BASE="https://your-model-endpoint.example.com/v1"
-export LANGFLOW_URL="http://your-langflow-host:7860/api/v1/run/<your-langflow-flow-id>"
-export GATEWAY_URL="https://your-mcp-gateway.example.com/mcp"
-export KEYCLOAK_URL="https://your-keycloak.example.com"
-
-# 1. Materialize seeds from your gateway's tools/list
-python3 -m sdg.scripts.materialize_seeds --gateway-url "$GATEWAY_URL" \
-  --keycloak-url "$KEYCLOAK_URL" --client-id <your-client-id>
-
-# 2. Dry run first -- a handful of examples, enough to validate the OSFT
-#    format with your training team before spending real compute
-python3 -m sdg.scripts.run-generation --dry-run
-
-# 3. Full run (pick tiers, or all 5)
-python3 -m sdg.scripts.run-generation \
-  --tiers single_tool,parallel,sequential,multi_turn,closed_loop
-
-# 4. Column-mapping, OSFT validation, dual-format delivery
-python3 -m sdg.scripts.run-evaluation
-
-# 5. Which tools actually got exercised vs. which scenarios intended
-python3 -m sdg.scripts.tool_coverage_report \
-  --input sdg/data/raw/some_tier_raw.jsonl --output-dir sdg/data/raw/
-```
-
-Output: `sdg/data/delivery/{single-turn,multi-turn}.jsonl`.
-
-### Option B — OpenShift AI / Kubeflow Pipelines
-
-Worth it once you're past the dry run and want: per-tier resilience (a
-failure in tier 4 doesn't erase tiers 1-3), result caching across reruns,
-and every run's artifacts browsable afterward instead of buried in pod logs.
-This is what I actually ran in production.
+This is what I actually ran in production, and what I'd recommend by
+default rather than treating it as the advanced path. You get: per-tier
+resilience (a failure in tier 4 doesn't erase tiers 1-3), result caching
+across reruns, and every run's artifacts browsable afterward instead of
+buried in pod logs.
 
 What's included in `sdg/openshift/` and `sdg/pipelines/`:
 
@@ -170,6 +134,50 @@ If you're not on OpenShift AI specifically but do have some other Kubeflow
 Pipelines install, `sdg_production_pipeline.py` should still work — swap
 `sdg-dspa.yaml` for however your Kubeflow install provisions artifact
 storage, and adjust the `IMAGE` constant to wherever you push images.
+
+### Option B — plain Python, no cluster needed
+
+No OpenShift AI, no Kubernetes at all. Good for trying the pipeline out
+before committing to Option A's setup, or for a one-off run on a laptop or
+VM with network access to your MCP Gateway and model endpoint.
+
+```bash
+pip install "sdg-hub==0.9.4" jsonschema pyyaml pandas requests
+
+export VLLM_API_KEY="..."          # or GEMINI_API_KEY, see note below
+export LANGFLOW_API_KEY="..."
+export CLIENT_SECRET="..."         # Keycloak/OIDC client secret for the MCP gateway
+export VLLM_API_BASE="https://your-model-endpoint.example.com/v1"
+export LANGFLOW_URL="http://your-langflow-host:7860/api/v1/run/<your-langflow-flow-id>"
+export GATEWAY_URL="https://your-mcp-gateway.example.com/mcp"
+export KEYCLOAK_URL="https://your-keycloak.example.com"
+
+# 1. Materialize seeds from your gateway's tools/list
+python3 -m sdg.scripts.materialize_seeds --gateway-url "$GATEWAY_URL" \
+  --keycloak-url "$KEYCLOAK_URL" --client-id <your-client-id>
+
+# 2. Dry run first -- a handful of examples, enough to validate the OSFT
+#    format with your training team before spending real compute
+python3 -m sdg.scripts.run-generation --dry-run
+
+# 3. Full run (pick tiers, or all 5)
+python3 -m sdg.scripts.run-generation \
+  --tiers single_tool,parallel,sequential,multi_turn,closed_loop
+
+# 4. Column-mapping, OSFT validation, dual-format delivery
+python3 -m sdg.scripts.run-evaluation
+
+# 5. Which tools actually got exercised vs. which scenarios intended
+python3 -m sdg.scripts.tool_coverage_report \
+  --input sdg/data/raw/some_tier_raw.jsonl --output-dir sdg/data/raw/
+```
+
+Output: `sdg/data/delivery/{single-turn,multi-turn}.jsonl`.
+
+No per-tier resilience here — if `run-generation.py` dies partway through,
+you restart from wherever `--tiers` picks back up. Fine for a dry run or a
+small curriculum; Option A earns its setup cost once you're generating at
+real volume.
 
 ## Directory structure
 
@@ -261,6 +269,20 @@ weak: test the stronger model against your actual failing scenarios first
 (real multi-turn tool execution against your live gateway), not just a
 one-shot prompt. In my case, "the model is too weak" was the wrong
 diagnosis. It was one missing sentence in a system prompt.
+
+**Why `flow-training.yaml` mentions LiteLLM at all, if your model endpoint
+is already OpenAI-compatible:** it's not an extra layer fighting that
+compatibility, it's what `sdg_hub`'s `LLMChatBlock` is built on internally —
+every call that block makes goes through LiteLLM's `acompletion()`, which
+isn't something this repo chose on top of an already-compatible endpoint.
+The `hosted_vllm/<model-name>` prefix just tells LiteLLM "this is a plain
+OpenAI-compatible endpoint, send requests straight to `api_base`" — it's a
+pass-through, not a competing abstraction. Point `api_base` at whatever
+fronts your model (a gateway proxy, vLLM directly, anything serving
+`/v1/chat/completions`) and it works the same way. I haven't verified
+whether Langflow's Agent component also routes through LiteLLM for its own
+calls or talks to an OpenAI-compatible endpoint directly — worth checking
+if you want to rule out LiteLLM entirely on that side.
 
 ## Troubleshooting
 
