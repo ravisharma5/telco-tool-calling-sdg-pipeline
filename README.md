@@ -179,6 +179,85 @@ you restart from wherever `--tiers` picks back up. Fine for a dry run or a
 small curriculum; Option A earns its setup cost once you're generating at
 real volume.
 
+## Example run
+
+Real numbers from a run I did against all 5 curriculum tiers, 21
+hand-curated seed scenarios, one Gemma 4 31B replica. Full output is in
+[`examples/first-production-run/`](examples/first-production-run/) —
+`single-turn.jsonl`, `multi-turn.jsonl`, the full coverage report, and a
+6-row sample of the coverage-gate failures discussed below.
+
+106 examples delivered, by tier:
+
+| Tier | Examples |
+|---|---|
+| single_tool | 66 |
+| parallel | 25 |
+| sequential | 5 |
+| multi_turn | 10 |
+| closed_loop | 0 |
+
+Three tools were never called, not once, across all 106 examples:
+
+- `telecomshow_interface_detail`
+- `tmf628retrieveTrackingRecord`
+- `tmf642acknowledge_alarm`
+
+Here's the part I didn't expect going in: this isn't really a "closed_loop
+tier" problem. It's these three specific tools. Two of the four `sequential`
+scenarios need one of these tools and produced zero examples each — same
+failure, just not labeled "closed_loop." Every scenario that needed
+`telecomshow_interface_detail`, `tmf628retrieveTrackingRecord`, or
+`tmf642acknowledge_alarm`, in any tier, failed the tool-coverage gate on
+every attempt. Scenarios that didn't need those three tools worked fine,
+regardless of how many other tools they needed or how dependent the calls
+were on each other.
+
+All three of those tools are the kind a NOC engineer reaches for out of
+professional judgment, not because a question spelled it out: pull
+interface diagnostics while you're correlating an alarm, check a tracking
+record after listing a performance job, acknowledge an alarm you're actively
+working. None of that is hard to call mechanically — the schema isn't
+unusual, the arguments aren't tricky. The model just never decided to.
+
+### What this means if you're fine-tuning an SLM for telecom
+
+I tested this specific gap against a frontier-class hosted model (Gemini) to
+rule out "the model just isn't strong enough." It had the identical default
+gap — same tools skipped, same pattern. The fix, for both models, was a
+missing instruction in the agent's system prompt, not a bigger model. (Full
+story in "The biggest one" under "What I learned," further down.)
+
+That result changes what I'd take away from this, and I think it's the
+actual argument for why this kind of data matters for a telecom SLM
+specifically:
+
+- This isn't a capacity problem. A 31B open model and a frontier hosted
+  model made the identical mistake by default. Telecom NOC escalation
+  convention — when to correlate before you escalate, which diagnostic to
+  pull for which fault type — just isn't common enough in general training
+  data for *any* general-purpose model to reproduce it reliably out of the
+  box, regardless of scale.
+- A system prompt fix is only as durable as every integration that
+  remembers to include it, correctly, forever. That's a real risk for an
+  SLM specifically, because the whole reason to choose an SLM over a
+  frontier model is usually to deploy it cheaply and widely — on-prem, at
+  the edge, across many tools and teams. The more places a model gets
+  embedded, the less realistic it is that every integration carries the
+  exact right operating instructions. A frontier model used behind one
+  carefully maintained chat interface doesn't have this problem the same
+  way.
+- Fine-tuning moves the fix from "something every deployment has to get
+  right" to "something the model already does." For an SLM that's going to
+  be redeployed across many telecom workflows, that's not a nice-to-have —
+  it's the only way the fix actually holds everywhere it needs to.
+
+So the practical case for this pipeline isn't "generate more examples." It's
+narrower and more useful than that: generate examples that specifically
+target the handful of tools and workflows a given base model skips by
+default, verify that with a real coverage gate instead of assuming, and
+train on exactly that gap.
+
 ## Directory structure
 
 ```
