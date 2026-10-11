@@ -16,10 +16,21 @@ definition) for anyone who wants to run this on a cluster instead of locally
 
 ## What you need
 
-1. **An MCP server/gateway** exposing the tools you want training data for
-   (TMF, NWDAF, CAMARA, device-layer, or your own). This pipeline talks to it
-   over the MCP Streamable HTTP transport with a JWT bearer token
-   (`client_credentials` grant against any OIDC provider, e.g. Keycloak).
+1. **An MCP Gateway fronting a full set of domain MCP servers, matching the
+   tool scope `sdg/config/seed-scenarios.yaml` expects**, if you want to use
+   the included curriculum as-is. Our scenarios were built against: TMF642
+   (alarms), TMF628 (performance/measurement jobs), TMF621 (trouble tickets),
+   NWDAF (network analytics), CAMARA (device location), and a device-layer
+   server (interfaces/BGP/show commands). `materialize_seeds.py` resolves
+   every `tool_subset` entry against your gateway's live `tools/list` and
+   **fails loudly** (not silently) if a named tool isn't found -- by design,
+   so a naming mismatch surfaces immediately rather than quietly producing
+   broken seeds. If you only have some of these domains, you'll need to trim
+   `seed-scenarios.yaml` down to the scenarios your tools actually cover
+   before running `materialize_seeds.py`, or point it at your own tool set
+   and author your own scenarios. This pipeline talks to the gateway over the
+   MCP Streamable HTTP transport with a JWT bearer token (`client_credentials`
+   grant against any OIDC provider, e.g. Keycloak).
 2. **A teacher model**, reachable as an OpenAI-compatible (or LiteLLM-supported)
    chat completions endpoint with function-calling support. We used a
    self-hosted Gemma 4 31B via vLLM; any model LiteLLM supports works --
