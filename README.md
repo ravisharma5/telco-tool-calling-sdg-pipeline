@@ -240,7 +240,7 @@ All 5 tiers, files in
 | single_tool | 66 | 241 |
 | parallel | 25 | 61 |
 | sequential | 5 | 45 |
-| multi_turn | 10 | 7 (0 from the pipeline run itself; see below for how these 7 came from a follow-up mechanism, not the flow) |
+| multi_turn | 10 | 7 (the pipeline itself produced 0 — see below) |
 | closed_loop | 0 | 2 |
 
 Total: 356, not 349 — the table counts what's actually in
@@ -291,65 +291,65 @@ message, and replay it through the exact same Langflow agent connector
 traced from `sdg_hub`'s own source rather than guessed). That script is
 [`sdg/scripts/run-multiturn-followup.py`](sdg/scripts/run-multiturn-followup.py).
 
-Two things came out of doing this for real instead of just patching the
-flow and hoping:
+Doing this for real instead of just patching the flow and hoping taught me
+a few things I wouldn't have guessed from reading the seed scenarios cold.
 
-- **Not every first turn is a valid setup for its own follow-up.** One
-  `multi_turn` scenario's follow-up is "What is the status of the ticket I
-  just created?" — which only makes sense if turn 1 actually created a
-  ticket. Checking the real tool trace (not just what the question *asked*
-  for) showed only 12 of 20 candidate rows had actually called
-  `tmf621createTroubleTicket` in turn 1; replaying the follow-up against
-  the other 8 produces a conversation built on a false premise. The script
-  filters on the real trace before attempting a follow-up, not on the
-  question text.
-- **The target-tools column and the actually-called tools column can
-  disagree, and the gap matters more here than elsewhere.** I'd assumed
-  `multiturn_perf_trend_followup`'s 20 candidates were all clean, 2-tool
-  setups, because the generated *question* asked for both tools in all 20.
-  The agent's real tool trace only called one of the two in several rows I
-  checked. A follow-up about "comparing to yesterday" doesn't naturally
-  re-trigger the tool that got skipped, so those rows fail combined
-  coverage the same way they'd have failed on a single exchange — the
-  follow-up can extend a conversation, it can't retroactively fix an
-  incomplete first turn.
-- The mock TMF621 backend doesn't persist what `tmf621createTroubleTicket`
-  creates: turn 1 reports "Ticket ID: 3180," and turn 2's status lookup
-  comes back describing a different, unrelated, pre-seeded ticket. Real
-  tool-coverage gate, real second turn, still a conversation a NOC engineer
-  would immediately flag as wrong — worth knowing if you're using this
-  mock backend for anything beyond single-exchange testing.
+Not every first turn is a valid setup for its own follow-up. One scenario's
+follow-up is "What is the status of the ticket I just created?" — which
+only makes sense if turn 1 actually created a ticket. Checking the real
+tool trace (not just what the question asked for) showed only 12 of 20
+candidate rows had actually called `tmf621createTroubleTicket` in turn 1;
+replaying the follow-up against the other 8 would've produced a
+conversation built on a false premise. The script filters on the real
+trace before attempting a follow-up, not on the question text.
 
-Final yield: **7 of 41 eligible attempts** produced a genuine, coverage-passing
-multi-turn conversation (16 of the original 57 were filtered out before even
-trying, on the prerequisite check above) — 2 from `multiturn_alarm_ticket_followup`,
-5 from `multiturn_analytics_interface_followup`, 0 from
+The target-tools column and the actually-called-tools column can disagree,
+and here that gap mattered more than usual. I'd assumed
+`multiturn_perf_trend_followup`'s 20 candidates were all clean, since the
+generated question asked for both tools in every one of them. The agent's
+real tool trace only called one of the two in several rows I checked. A
+follow-up about "comparing to yesterday" doesn't naturally re-trigger the
+tool that got skipped, so those rows fail combined coverage the same way
+they'd have failed on a single exchange — a follow-up can extend a
+conversation, it can't retroactively fix an incomplete first turn.
+
+And the mock TMF621 backend doesn't persist what `tmf621createTroubleTicket`
+creates: turn 1 reports "Ticket ID: 3180," and turn 2's status lookup comes
+back describing a different, unrelated, pre-seeded ticket. Real
+tool-coverage gate, real second turn, still a conversation a NOC engineer
+would immediately flag as wrong — worth knowing if you're using this mock
+backend for anything past single-exchange testing.
+
+7 of the 41 eligible attempts produced a genuine, coverage-passing
+multi-turn conversation (the other 16 of the original 57 got filtered out
+before even trying, on the prerequisite check above): 2 from
+`multiturn_alarm_ticket_followup`, 5 from
+`multiturn_analytics_interface_followup`, 0 from
 `multiturn_perf_trend_followup` (every one of its 20 candidates hit the
-target-tools-vs-actually-called gap described above). That moved `multi_turn`
-from 0 to 7 examples and `tmf642retrieveAlarm` off the "never called" list
-project-wide. Small numbers, but every one of them is a real second turn
-through the live agent, not a templated one, and the all-5-tiers delivery
-files in `examples/second-production-run/` reflect this merged-in result
-(356 examples total, not the 349 from the first pass through evaluation).
+target-vs-actual gap above). Not a big number, but every one of them went
+through the live agent for a real second turn, not a template. It also
+knocked `tmf642retrieveAlarm` off the "never called" list project-wide. The
+delivery files in `examples/second-production-run/` already have these
+merged in — 356 examples total, not the 349 you'd get from the first pass
+through evaluation.
 
-One more real bug came out of actually running this against genuine
-multi-turn data for the first time: `serialize_osft.py`'s `_serialize_turn()`
-unconditionally assumed every turn has at least one tool call, and raised
-`ValueError("Trace has no tool calls")` otherwise. That's the right bar for
-a *standalone* single-turn example, but not for one turn inside a longer
-conversation — a passing `multiturn_analytics_interface_followup` row's
-third turn was the agent correctly asking "which interface?" instead of
-guessing, with zero new tool calls, and serialization crashed on it. Fixed
-to let a multi-turn turn have no tool calls (`serialize_single_turn()`'s own
+Running this against genuine multi-turn data for the first time also found
+a real bug in `serialize_osft.py`: `_serialize_turn()` assumed every turn
+has at least one tool call, and raised `ValueError("Trace has no tool
+calls")` otherwise. That's the right bar for a standalone single-turn
+example, but not for one turn inside a longer conversation — a passing
+`multiturn_analytics_interface_followup` row's third turn was the agent
+correctly asking "which interface?" instead of guessing, with zero new
+tool calls, and serialization crashed on exactly that. Fixed to let a
+multi-turn turn have no tool calls (`serialize_single_turn()`'s own
 separate check is untouched, so a genuinely tool-free single-turn example
-still correctly gets rejected). This is a one-line symptom of a bigger
-point: this project's OSFT serializer had never actually been exercised by
-multi-turn data with more than one real tool-using turn until this run,
-because none existed before it.
+still correctly gets rejected). Nobody had hit this before because no
+multi-turn data with more than one real tool-using turn had ever existed
+to exercise it.
 
-The mechanism only works as well as the turn-1 data it's extending, though
-— for 2 of the 3 `multi_turn` scenarios here, that ceiling turned out to be
-lower than reading the question text alone would suggest.
+The mechanism is only as good as the turn-1 data it's extending, though —
+for 2 of the 3 `multi_turn` scenarios here, that ceiling turned out lower
+than reading the question text alone would've suggested.
 
 ## Directory structure
 
@@ -443,3 +443,29 @@ Empty tool-call arrays: the model server's tool-call parser probably doesn't mat
 `EmptyDatasetError` from a quality-filter block can be legitimate. I hit it when an entire resample batch failed the quality gate on a hard seed. `run-generation.py` counts that attempt as zero survivors and continues. Custom retry logic around `flow.generate()` should do the same.
 
 Empty tool traces from the agent: confirm the MCP handshake completes (`Mcp-Session-Id` on the `initialize` response), and that Langflow's MCP Tools component is wired to the Agent's `tools` input. A component sitting unconnected on the canvas is unused.
+
+## Thanks
+
+None of this is built from scratch — it leans heavily on other people's work:
+
+- [`sdg_hub`](https://github.com/Red-Hat-AI-Innovation-Team/sdg_hub) (Red Hat
+  AI Innovation Team) is the actual generation engine. The `MCP Server
+  Distillation` flow, the tool-use agent blocks, the checkpointing — this
+  pipeline is a thin layer of curriculum design and glue code around it.
+- [Langflow](https://github.com/langflow-ai/langflow) is the agent runtime
+  that actually drives tool calls against the MCP Gateway.
+- [LiteLLM](https://github.com/BerriAI/litellm) is what lets this point at
+  either a self-hosted vLLM endpoint or a hosted API like Gemini with a
+  one-line config change.
+- Google's [Gemini Developer API](https://ai.google.dev/) is the teacher
+  model behind the second production run.
+- [Kubeflow Pipelines](https://www.kubeflow.org/docs/components/pipelines/)
+  and OpenShift AI's Data Science Pipelines are what turned this from
+  notebooks into something that survives a node dying mid-run.
+- [Garage](https://garagehq.deuxfleurs.fr/) is the S3-compatible object
+  store behind every pipeline artifact.
+
+And thanks to Farbod's team for being the actual audience for this —
+reviewing format, pushing on the closed_loop/sequential gaps, and giving us
+a reason to go find a stronger teacher model instead of just shipping
+whatever the first run produced.
