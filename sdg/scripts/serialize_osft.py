@@ -5,12 +5,12 @@ Converts sdg_hub pipeline output (tool-calling traces as dicts) into
 Training Hub's OSFT-compatible JSONL format with proper messages arrays,
 tool_calls, and tool_call_id threading.
 
-Supports both single-turn and multi-turn trajectory formats. Prefers
-original tool_call_ids from the teacher model's trace when available,
-falling back to synthetic UUIDs only if absent.
+Supports both single-turn and multi-turn trajectory formats (D-20).
+Prefers original tool_call_ids from the teacher model's trace when
+available, falling back to synthetic UUIDs only if absent.
 
 OSFT JSONL schema is sourced from Training Hub's documented
-messages/tool_calls/tool_call_id structure.
+messages/tool_calls/tool_call_id structure (D-18).
 
 Usage:
     python -m sdg.scripts.serialize_osft \\
@@ -93,18 +93,31 @@ def _serialize_turn(turn: dict) -> tuple[list[dict], list[dict]]:
 
     Returns a list of messages for one user turn:
       user, assistant(tool_calls), tool..., assistant(answer)
+
+    A turn with no tool calls is valid in a genuine multi-turn conversation
+    (e.g. the agent asking a clarifying question, or answering directly from
+    context already established in an earlier turn) -- confirmed live,
+    2026-10-15: a real multiturn_analytics_interface_followup conversation's
+    third turn ("Is there an alarm associated with this interface?") had the
+    agent correctly ask which interface, with zero new tool calls, rather
+    than hallucinating one. Only serialize_single_turn() enforces "must have
+    at least one tool call" (via its own separate check before calling this
+    function) -- that's the right bar for a standalone single-turn example,
+    but not for one turn inside a longer conversation that demonstrates
+    multi-turn tool use overall.
     """
     question = turn.get("question", "")
     tool_trace = turn.get("tool_trace") or []
     answer = turn.get("answer", "")
 
-    if not tool_trace:
-        raise ValueError("Trace has no tool calls")
-
     messages: list[dict] = []
 
     # User message
     messages.append({"role": "user", "content": question})
+
+    if not tool_trace:
+        messages.append({"role": "assistant", "content": answer})
+        return messages, []
 
     # Determine call IDs and build tool_calls array
     tool_calls = []

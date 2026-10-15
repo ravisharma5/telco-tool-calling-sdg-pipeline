@@ -136,6 +136,16 @@ python3 -m sdg.scripts.run-evaluation
 # 5. Which tools were actually called, against what the scenarios asked for
 python3 -m sdg.scripts.tool_coverage_report \
   --input sdg/data/raw/some_tier_raw.jsonl --output-dir sdg/data/raw/
+
+# 6. Optional: if multi_turn's single-exchange attempts cover most but not
+#    all of a scenario's tools, extend them with a real follow-up turn
+#    instead of re-running generation from scratch. See "multi_turn was
+#    never actually multi-turn" above for why this exists.
+python3 -m sdg.scripts.run-multiturn-followup \
+  --input sdg/data/raw/multi_turn_coverage_failed.jsonl \
+  --seeds sdg/config/seed-scenarios.yaml \
+  --output sdg/data/raw/multi_turn_raw.jsonl \
+  --rejected-output sdg/data/raw/multi_turn_still_failed.jsonl
 ```
 
 Output goes to `sdg/data/delivery/{single-turn,multi-turn}.jsonl`.
@@ -209,19 +219,161 @@ TMF628/NWDAF performance-correlation workflow and the device-layer
 disambiguation gap (`telecomshow_interface_detail` vs. similar-sounding
 tools), not a general capacity upgrade across the board.
 
+### Second production run (2026-10-15): swapped the teacher, re-ran all 5 tiers
+
+I followed through on the ask above. Vertex AI's Gemini was the first choice
+of hosted API, but it hit a real IAM wall: the service account's
+`GOOGLE_APPLICATION_CREDENTIALS` auth worked, but the account had zero role
+bindings on the GCP project and I didn't have `setIamPolicy` rights to grant
+`roles/aiplatform.user` myself — a people/access problem, not a technical
+one. The Gemini Developer API (AI Studio) sidesteps GCP IAM entirely: a
+plain API key via `GEMINI_API_KEY`, which LiteLLM picks up automatically.
+`model_config.model` became `gemini/gemini-3.8-flash`, no other code
+changes. Confirmed end to end in a real KFP run before trusting it — same
+flow, same gate, just a different `model:` line.
+
+All 5 tiers, files in
+[`examples/second-production-run/`](examples/second-production-run/):
+
+| Tier | Examples (first run, Gemma 4) | Examples (this run, Gemini) |
+|---|---|---|
+| single_tool | 66 | 241 |
+| parallel | 25 | 61 |
+| sequential | 5 | 45 |
+| multi_turn | 10 | 7 (0 from the pipeline run itself; see below for how these 7 came from a follow-up mechanism, not the flow) |
+| closed_loop | 0 | 2 |
+
+Total: 356, not 349 — the table counts what's actually in
+`examples/second-production-run/`'s delivery files, after the multi_turn
+follow-up work below landed.
+
+Don't read too much into the raw counts side by side — the two runs sampled
+a different number of attempts per tier, so this isn't a controlled A/B.
+But the direction is real and worth noting: `sequential` and `closed_loop`
+both moved off their floor with the stronger teacher (`closed_loop` 0 → 2),
+without touching the system prompt or the coverage gate. That's consistent
+with the capacity theory from the first run — it's just that a frontier
+model being *available as the actual teacher*, not just spot-tested on one
+scenario, is a different experiment than what I'd run before. It's still
+not a full fix: 2 of 5 `closed_loop` scenario types survived, not 5 of 5.
+Swapping the teacher narrowed the gap; it didn't close it.
+
+The pipeline itself produced exactly 0 `multi_turn` examples this run, same
+as before the teacher swap — a different, more fundamental finding than the
+first run's 10, not a regression from it. Full story below, including how 7
+of those 0 became real examples anyway.
+
+### multi_turn was never actually multi-turn
+
+I went looking for why `multi_turn` dropped from 10 to 0 and found something
+more fundamental than a flaky scenario: `sdg_hub==0.9.4` ships 16 flows, and
+exactly one of them — `MCP Server Distillation`, the one this whole pipeline
+runs — does agentic tool-use generation at all. It is single-exchange only.
+Every tier, including `multi_turn`, runs the identical one-question,
+one-trajectory, one-answer flow. `seed-scenarios.yaml`'s `follow_up_prompts`
+field looks like it should drive a second conversational turn; its own
+comment says otherwise — it's documentation of original intent, not a
+literal flow input. The expectation seems to have been that a 3-tool
+`multi_turn` scenario would naturally produce one question needing all 3
+tools, the same way 2-tool `parallel`/`sequential` scenarios do. In
+practice the question-generator doesn't reliably scale that up to 3, so the
+coverage gate (sized for a real two-turn conversation) rejected every
+`multi_turn` attempt on every tier run so far, including this one: 57
+attempts, 57 coverage-gate failures, 0 survivors.
+
+Rather than re-run the (expensive) exploration + question-generation step
+hoping for a better roll, I reused those 57 already-generated,
+already-quality-checked single-exchange attempts and extended each one with
+a real second turn: take the first exchange's question + tool trace +
+answer, append the scenario's `follow_up_prompts` text as a new user
+message, and replay it through the exact same Langflow agent connector
+`AgentBlock` uses internally (`ChatAgentRequest` / `connector.send()`,
+traced from `sdg_hub`'s own source rather than guessed). That script is
+[`sdg/scripts/run-multiturn-followup.py`](sdg/scripts/run-multiturn-followup.py).
+
+Two things came out of doing this for real instead of just patching the
+flow and hoping:
+
+- **Not every first turn is a valid setup for its own follow-up.** One
+  `multi_turn` scenario's follow-up is "What is the status of the ticket I
+  just created?" — which only makes sense if turn 1 actually created a
+  ticket. Checking the real tool trace (not just what the question *asked*
+  for) showed only 12 of 20 candidate rows had actually called
+  `tmf621createTroubleTicket` in turn 1; replaying the follow-up against
+  the other 8 produces a conversation built on a false premise. The script
+  filters on the real trace before attempting a follow-up, not on the
+  question text.
+- **The target-tools column and the actually-called tools column can
+  disagree, and the gap matters more here than elsewhere.** I'd assumed
+  `multiturn_perf_trend_followup`'s 20 candidates were all clean, 2-tool
+  setups, because the generated *question* asked for both tools in all 20.
+  The agent's real tool trace only called one of the two in several rows I
+  checked. A follow-up about "comparing to yesterday" doesn't naturally
+  re-trigger the tool that got skipped, so those rows fail combined
+  coverage the same way they'd have failed on a single exchange — the
+  follow-up can extend a conversation, it can't retroactively fix an
+  incomplete first turn.
+- The mock TMF621 backend doesn't persist what `tmf621createTroubleTicket`
+  creates: turn 1 reports "Ticket ID: 3180," and turn 2's status lookup
+  comes back describing a different, unrelated, pre-seeded ticket. Real
+  tool-coverage gate, real second turn, still a conversation a NOC engineer
+  would immediately flag as wrong — worth knowing if you're using this
+  mock backend for anything beyond single-exchange testing.
+
+Final yield: **7 of 41 eligible attempts** produced a genuine, coverage-passing
+multi-turn conversation (16 of the original 57 were filtered out before even
+trying, on the prerequisite check above) — 2 from `multiturn_alarm_ticket_followup`,
+5 from `multiturn_analytics_interface_followup`, 0 from
+`multiturn_perf_trend_followup` (every one of its 20 candidates hit the
+target-tools-vs-actually-called gap described above). That moved `multi_turn`
+from 0 to 7 examples and `tmf642retrieveAlarm` off the "never called" list
+project-wide. Small numbers, but every one of them is a real second turn
+through the live agent, not a templated one, and the all-5-tiers delivery
+files in `examples/second-production-run/` reflect this merged-in result
+(356 examples total, not the 349 from the first pass through evaluation).
+
+One more real bug came out of actually running this against genuine
+multi-turn data for the first time: `serialize_osft.py`'s `_serialize_turn()`
+unconditionally assumed every turn has at least one tool call, and raised
+`ValueError("Trace has no tool calls")` otherwise. That's the right bar for
+a *standalone* single-turn example, but not for one turn inside a longer
+conversation — a passing `multiturn_analytics_interface_followup` row's
+third turn was the agent correctly asking "which interface?" instead of
+guessing, with zero new tool calls, and serialization crashed on it. Fixed
+to let a multi-turn turn have no tool calls (`serialize_single_turn()`'s own
+separate check is untouched, so a genuinely tool-free single-turn example
+still correctly gets rejected). This is a one-line symptom of a bigger
+point: this project's OSFT serializer had never actually been exercised by
+multi-turn data with more than one real tool-using turn until this run,
+because none existed before it.
+
+The mechanism only works as well as the turn-1 data it's extending, though
+— for 2 of the 3 `multi_turn` scenarios here, that ceiling turned out to be
+lower than reading the question text alone would suggest.
+
 ## Directory structure
 
 ```
 sdg/
   config/        flow-training.yaml, flow-evaluation.yaml, seed-scenarios.yaml,
                  langflow-agent-system-prompt.md
-  lib/           osft_validation.py, trace_utils.py, streaming_llm_chat_block.py
+  lib/           osft_validation.py, trace_utils.py, streaming_llm_chat_block.py,
+                 retrying_http_client.py (5xx retry patch for sdg_hub's agent
+                 connector), debug_filter_rejections.py (logs what a quality
+                 filter actually rejected, not just a row count)
   scripts/       run-generation.py, run-evaluation.py, materialize_seeds.py,
-                 serialize_osft.py, tool_coverage_report.py, *.sh helpers
+                 serialize_osft.py, tool_coverage_report.py,
+                 run-multiturn-followup.py (extends already-generated
+                 single-exchange rows with a real second turn -- see "multi_turn
+                 was never actually multi-turn" above), *.sh helpers
   notebooks/     dry-run, exploration, and production-run notebooks
-  pipelines/     Kubeflow Pipelines definition (Option A)
+  pipelines/     Kubeflow Pipelines definition (Option A). Per-seed-chunk
+                 checkpointing + task-level retry with a corrected backoff
+                 policy -- see the retry comment in sdg_production_pipeline.py
+                 if you're tuning this for your own failure modes.
   openshift/     Dockerfile and Kubernetes manifests (Option A).
                  sdg-dry-run-job.yaml can run on its own.
+                 sdg-checkpoints-pvc.yaml backs the checkpointing above.
 
 mcp/camara/specs/camara_location_retrieval.yaml
 ```

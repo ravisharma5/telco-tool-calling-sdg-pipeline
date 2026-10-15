@@ -45,12 +45,29 @@ try:
     from sdg_hub import FlowRegistry, Flow  # type: ignore[import-untyped]
     from sdg_hub.core.utils.error_handling import EmptyDatasetError
     from sdg.lib.streaming_llm_chat_block import patch_llm_chat_block_for_streaming
+    from sdg.lib.debug_filter_rejections import patch_column_value_filter_for_diagnostics
+    from sdg.lib.retrying_http_client import patch_http_client_for_5xx_retry
 
     # Swap every LLMChatBlock in any loaded flow for a streaming-aware one --
-    # see streaming_llm_chat_block.py for why (works around a load balancer's
-    # idle-connection timeout on long non-streaming generations). Must run
+    # see streaming_llm_chat_block.py for why (AWS ELB idle-connection
+    # timeout on long non-streaming generations, confirmed live). Must run
     # before FlowRegistry.discover_flows()/Flow.from_yaml() are called below.
     patch_llm_chat_block_for_streaming()
+    # 2026-10-14: diagnostic patch added while investigating 10/11 single_tool
+    # scenarios reproducibly failing filter_incomplete_responses -- see
+    # debug_filter_rejections.py's module docstring. Logs rejected rows'
+    # actual content (question, agent response, completeness rating) instead
+    # of just a row/column count, which checkpointing can't surface since
+    # filtered-to-zero rows never get checkpointed in the first place.
+    patch_column_value_filter_for_diagnostics()
+    # 2026-10-14: retry 5xx errors from AgentBlock's connector, not just
+    # connection failures -- see retrying_http_client.py's module docstring.
+    # Confirmed live: a single transient HTTP 500/503 (a node-failure
+    # cascade, a WASM-plugin reload race) on the last of 20
+    # run_expert_trajectory agent calls discarded all 19 already-completed
+    # calls for that seed, repeatedly, because sdg_hub's existing retry
+    # infrastructure never covered HTTP status errors at all.
+    patch_http_client_for_5xx_retry()
 except ImportError:
     FlowRegistry = None  # type: ignore[assignment,misc]
     Flow = None  # type: ignore[assignment,misc]
@@ -288,19 +305,54 @@ def _load_seed_dataframe(seeds_path: Path, tiers: list[str] | None = None):
     return records
 
 
-# Default max_concurrency for flow.generate() calls. A fully-serialized
-# value of 1 makes the tool-coverage gate's resampling very slow -- a single
-# tier can take hours once you add retries on top of generation. The 504s
-# that originally motivated serializing requests were actually caused by a
-# non-streaming connection timing out, not by concurrent requests (see
-# streaming_llm_chat_block.py) -- now that's fixed, raising concurrency back
-# up should be safe. Watch the first few tiers/attempts after raising this
+# Default max_concurrency for flow.generate() calls. Raised from the
+# fully-serialized value (1) used during the 2026-10-09 dry-run and the
+# first tool-coverage-gated KFP run -- that run's single_tool tier alone
+# took ~5 hours for one attempt plus coverage-gate retries, which multiplies
+# total runtime by up to MAX_ATTEMPTS (3) per scenario needing a resample.
+# Confirmed live during the 504 investigation that concurrency=3 was NOT
+# what caused those timeouts (streaming was -- see streaming_llm_chat_block.py
+# and the comment at the call site below); this value is being raised again
+# now that the actual timeout mechanism is fixed, with the expectation that
+# it should be safe. Watch the first few tiers/attempts after raising this
 # for new failure modes (vLLM queueing/backpressure, Langflow agent
 # concurrency limits) that a request-level timeout fix wouldn't address.
-GENERATION_MAX_CONCURRENCY = 4
+#
+# 2026-10-12: raised 4 -> 8 to match the model's new 2-replica capacity, but
+# reverted back to 4 the same day -- confirmed live that Langflow (the
+# orchestrating agent in front of the model, NOT the model itself) is the
+# real bottleneck at this concurrency. Langflow runs as a single-replica
+# StatefulSet backed by SQLite on a per-pod PVC (LANGFLOW_DATABASE_URL=
+# sqlite:////data/langflow.db) -- it cannot be horizontally scaled without a
+# shared-database migration (a new replica would start with an empty DB and
+# no flows configured), so doubling the model's replicas did not add any
+# usable concurrency headroom on the agent side. At concurrency=8, one
+# run_expert_trajectory request exceeded the connector's 120s client-side
+# timeout even though Langflow itself wasn't CPU-starved -- confirmed via
+# oc adm top (21m cores, 1.8Gi mem) while jobs were still completing
+# successfully around the failure. 4 is the last value proven to run
+# error-free through explore_server/generate_questions/early
+# run_expert_trajectory rows before 8 was tried.
+#
+# 2026-10-13: raised back to 8, paired this time with LANGFLOW_NUM_WORKERS
+# 4 -> 8 (and a matching resource bump to requests cpu=4/memory=8Gi, limits
+# cpu=8/memory=12Gi) on the langflow-service StatefulSet -- the single-worker
+# process was the actual bottleneck the first time this was tried, not
+# Langflow generally, and that bottleneck is gone now that the process count
+# matches the request concurrency. Also raised request-level timeout to
+# 300s (flow-training.yaml) since the earlier revert. Watch the first tier
+# for a repeat of the same failure mode before trusting this long-term.
+GENERATION_MAX_CONCURRENCY = 8
 
 
-def _generate_once(flow, seeds: list[dict], runtime_params: dict, max_concurrency: int) -> list[dict]:
+def _generate_once(
+    flow,
+    seeds: list[dict],
+    runtime_params: dict,
+    max_concurrency: int,
+    checkpoint_dir: str | None = None,
+    checkpoint_save_freq: int | None = None,
+) -> list[dict]:
     """Run flow.generate() once over the given seeds, returning output rows as dicts.
 
     sdg_hub's Flow.generate() requires a pandas DataFrame or HF Dataset, not
@@ -308,6 +360,16 @@ def _generate_once(flow, seeds: list[dict], runtime_params: dict, max_concurrenc
     normalization of whatever generate() returns, so callers (including the
     tool-coverage rejection-sampling retry loop in _run_generation) can
     invoke a single attempt without repeating this boilerplate.
+
+    checkpoint_dir/checkpoint_save_freq are passed straight through to
+    sdg_hub's own execute_flow() (verified via source inspection of
+    sdg_hub==0.9.4, not assumed from docs): when set, it chunks `seeds`
+    into groups of checkpoint_save_freq *pre-expansion* seed rows, runs each
+    chunk through every flow block, and saves a checkpoint JSONL after each
+    chunk -- so a crash partway through a tier only loses the in-flight
+    chunk's LLM/agent calls, not the whole tier. See _run_generation's call
+    site for why this needs per-(tier, attempt) scoping, not a single shared
+    directory.
     """
     import pandas as pd
     seed_df = pd.DataFrame(seeds)
@@ -315,6 +377,8 @@ def _generate_once(flow, seeds: list[dict], runtime_params: dict, max_concurrenc
         dataset=seed_df,
         runtime_params=runtime_params,
         max_concurrency=max_concurrency,
+        checkpoint_dir=checkpoint_dir,
+        save_freq=checkpoint_save_freq,
     )
 
     if hasattr(output, "iterrows"):
@@ -335,6 +399,8 @@ def _run_generation(
     output_dir: Path,
     tier_name: str,
     dry_run: bool = False,
+    checkpoint_dir: Path | None = None,
+    checkpoint_save_freq: int = 1,
 ) -> list[dict]:
     """Run the sdg_hub generation flow for a single tier.
 
@@ -344,6 +410,18 @@ def _run_generation(
         output_dir: Directory to write raw output JSONL.
         tier_name: Name of the curriculum tier.
         dry_run: If True, limit to 10 examples.
+        checkpoint_dir: Base directory for sdg_hub's own per-seed-chunk
+            checkpointing (opt-in; None disables it entirely, same as
+            before this was added). Must be on storage that survives a pod
+            restart to be useful -- see sdg_production_pipeline.py's
+            checkpoint PVC. Disabled for dry-run regardless of this value
+            (10-example smoke runs don't benefit, and a stale checkpoint
+            from a prior dry-run could confuse the content-based resume
+            matching).
+        checkpoint_save_freq: Seed rows (pre-multiply_tool_rows expansion)
+            per checkpoint chunk. See module docstring note at the
+            GENERATION_MAX_CONCURRENCY definition for how this composes
+            with the tool-coverage retry loop below.
 
     Returns:
         List of generated example dicts.
@@ -405,20 +483,21 @@ def _run_generation(
     # Tool-coverage rejection-sampling gate: the flow's own quality filters
     # (question-quality, response-completeness) score narrative quality, not
     # whether the agent actually exercised the tools a hand-curated scenario
-    # intended. We saw the teacher model default to a "list alarms, open a
-    # ticket" pattern and skip harder tools (performance-correlation jobs,
-    # interface/BGP diagnostics) even when a scenario's tool_subset called
-    # for them -- a gap the existing filters can't catch, since they never
-    # compare the trace against intended_tools at all. For scenarios
-    # carrying an intended_tools passthrough column (every hand-curated
-    # seed, via materialize_seeds.py), resample up to MAX_COVERAGE_RETRIES
-    # extra times and only accept a trajectory that actually called every
-    # intended tool. After the last attempt, keep a record of anything that
-    # still didn't pass -- a candidate for a stronger teacher model on that
-    # specific scenario, not training data as-is. Organic seeds with no
-    # intended_tools (no ground truth to check) pass on the first attempt,
-    # same as before this gate existed -- see row_passes_tool_coverage()'s
-    # docstring.
+    # intended. A dry-run showed the teacher model defaulting to a "list
+    # alarms, open a ticket" pattern and skipping harder tools (TMF628
+    # performance jobs, interface/BGP diagnostics) even when a scenario's
+    # tool_subset called for them -- a gap self-distillation's existing
+    # filters cannot catch, since they never compare the trace against
+    # intended_tools at all. For scenarios carrying an intended_tools
+    # passthrough column (every hand-curated seed, via
+    # materialize_seeds.py), resample up to MAX_COVERAGE_RETRIES extra times
+    # and only accept a trajectory that actually called every intended tool;
+    # after the last attempt, keep a record of anything that still didn't
+    # pass as a fallback signal that this scenario may need a stronger
+    # teacher model, not as training data (see the README's "Example run"
+    # section). Organic seeds with no intended_tools (no ground truth to
+    # check) pass on the first attempt, same as before this gate existed --
+    # see row_passes_tool_coverage()'s docstring.
     MAX_COVERAGE_RETRIES = 2
     MAX_ATTEMPTS = MAX_COVERAGE_RETRIES + 1
 
@@ -444,26 +523,71 @@ def _run_generation(
         # back up should be safe now that streaming is in place -- but it
         # wasn't re-validated under the tool-coverage gate's extra retry
         # load, so watch early attempts after any change here.
+        #
+        # checkpoint_dir is scoped per (tier, attempt), not shared across
+        # attempts -- 2026-10-13, added after confirming via sdg_hub source
+        # that its resume matching is purely content-based (hashes the
+        # *pre-expansion* seed columns common to old and new input). Attempt
+        # 2+ only re-processes scenarios whose attempt-1 trajectory FAILED
+        # the tool-coverage gate below -- those seeds' pre-expansion columns
+        # are identical to attempt 1's (same scenario, same tool_list), so a
+        # shared checkpoint dir would make attempt 2 incorrectly match and
+        # skip them, silently reusing the inadequate attempt-1 trajectory
+        # instead of actually resampling. Scoping per-attempt means a
+        # crash-and-resubmit mid-tier still gets the full benefit: attempt 1
+        # replays fast from its own checkpoint (already done), correctly
+        # re-derives the same `remaining` set, and attempt 2 resumes from
+        # wherever its own (separate) checkpoint got to.
+        attempt_checkpoint_dir = (
+            str(checkpoint_dir / tier_name / f"attempt_{attempt}")
+            if checkpoint_dir and not dry_run
+            else None
+        )
         try:
-            rows = _generate_once(flow, current_seeds, runtime_params, GENERATION_MAX_CONCURRENCY)
+            rows = _generate_once(
+                flow,
+                current_seeds,
+                runtime_params,
+                GENERATION_MAX_CONCURRENCY,
+                checkpoint_dir=attempt_checkpoint_dir,
+                checkpoint_save_freq=checkpoint_save_freq if attempt_checkpoint_dir else None,
+            )
         except EmptyDatasetError:
             # sdg_hub's own quality filters (question-quality, response-
-            # completeness) can legitimately zero out an entire attempt --
-            # we saw a coverage-gate resample of a single seed (multiplied
-            # to 20 rows by multiply_tool_rows) where all 20 failed
-            # filter_incomplete_responses, and flow.generate() raises
-            # EmptyDatasetError rather than returning an empty result.
-            # Within this retry loop that's just "this attempt produced
-            # nothing," not a fatal error -- treat it as zero rows so the
-            # loop resamples again (or records a coverage-gate failure on
-            # the last attempt) instead of crashing the whole tier.
-            logger.warning(
-                "Tier '%s' attempt %d/%d: all rows filtered out by sdg_hub's "
-                "own quality gates (EmptyDatasetError) -- treating as zero "
-                "survivors for this attempt.",
-                tier_name, attempt, MAX_ATTEMPTS,
-            )
+            # completeness) can legitimately zero out a single chunk -- e.g.
+            # a coverage-gate resample of one seed (multiplied to 20 rows by
+            # multiply_tool_rows) had all 20 fail filter_incomplete_responses.
+            # When that happens sdg_hub's _process_with_checkpointing has no
+            # per-chunk exception handling (confirmed via source inspection,
+            # 2026-10-13): the exception propagates out of flow.generate()
+            # immediately, WITHOUT returning any earlier chunks in this same
+            # attempt that already succeeded and were already written to
+            # checkpoint_*.jsonl files on disk by FlowCheckpointer.
+            # Originally this handler just discarded everything with
+            # `rows = []` -- confirmed live this threw away 15 perfectly
+            # good, already-generated examples from seed 1 of an 11-seed
+            # attempt because seed 2 alone hit this empty-chunk case. Recover
+            # whatever chunks did succeed from disk instead of discarding
+            # them; only seeds whose chunk never completed are genuinely
+            # zero rows for this attempt (and get resampled/recorded as
+            # coverage-gate failures same as before).
             rows = []
+            if attempt_checkpoint_dir and os.path.isdir(attempt_checkpoint_dir):
+                import pandas as pd
+                checkpoint_files = sorted(Path(attempt_checkpoint_dir).glob("checkpoint_*.jsonl"))
+                if checkpoint_files:
+                    recovered = pd.concat(
+                        [pd.read_json(f, lines=True) for f in checkpoint_files],
+                        ignore_index=True,
+                    )
+                    rows = recovered.to_dict("records")
+            logger.warning(
+                "Tier '%s' attempt %d/%d: a chunk was filtered to zero rows by "
+                "sdg_hub's own quality gates (EmptyDatasetError), which aborts "
+                "the whole attempt in sdg_hub -- recovered %d row(s) from "
+                "earlier chunks' checkpoint files instead of discarding them.",
+                tier_name, attempt, MAX_ATTEMPTS, len(rows),
+            )
 
         for row in rows:
             scenario = row.get("scenario_name") or row.get("mcp_server_name")
@@ -484,8 +608,8 @@ def _run_generation(
         logger.warning(
             "Tier '%s': %d scenario(s) never produced a trajectory covering all "
             "intended_tools after %d attempts: %s -- excluded from training output, "
-            "kept in %s_coverage_failed.jsonl as a candidate for a stronger "
-            "teacher model on that specific scenario.",
+            "kept in %s_coverage_failed.jsonl. A stronger teacher model for "
+            "this scenario is the documented fallback (see the README).",
             tier_name, len(remaining), MAX_ATTEMPTS, sorted(remaining.keys()), tier_name,
         )
 
@@ -553,7 +677,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Limit to a handful of examples for format validation before a full run",
+        help="Limit to 10 examples for format validation",
     )
     parser.add_argument(
         "--gateway-url",
@@ -585,6 +709,34 @@ def build_parser() -> argparse.ArgumentParser:
         "--resume",
         action="store_true",
         help="Resume from last checkpoint (uses .generation_manifest.json)",
+    )
+    parser.add_argument(
+        "--checkpoint-dir",
+        default=os.environ.get("CHECKPOINT_DIR"),
+        help=(
+            "Base directory for sdg_hub's own per-seed-chunk checkpointing "
+            "within a tier (opt-in; omit/unset to disable, same behavior as "
+            "before this flag existed). This is a finer-grained complement "
+            "to --resume's per-TIER manifest, not a replacement -- a crash "
+            "partway through a tier's run_expert_trajectory block only "
+            "loses the in-flight chunk's LLM/agent calls, not the whole "
+            "tier. MUST be on storage that survives a pod restart to be "
+            "useful (e.g. a mounted PVC in KFP, not /tmp) -- see "
+            "sdg_production_pipeline.py's checkpoint PVC."
+        ),
+    )
+    parser.add_argument(
+        "--checkpoint-save-freq",
+        type=int,
+        default=1,
+        help=(
+            "Seed rows (pre-multiply_tool_rows-expansion) per checkpoint "
+            "chunk. Lower = finer-grained resume, more checkpoint file "
+            "writes. Default 1 since per-tier seed counts are small "
+            "(single digits to ~20) -- each one's full expanded trajectory "
+            "set gets checkpointed independently. Only takes effect if "
+            "--checkpoint-dir is set."
+        ),
     )
     parser.add_argument(
         "--verbose", "-v",
@@ -675,6 +827,8 @@ def main(argv: list[str] | None = None) -> int:
                 output_dir=output_dir,
                 tier_name=tier_name,
                 dry_run=args.dry_run,
+                checkpoint_dir=Path(args.checkpoint_dir) if args.checkpoint_dir else None,
+                checkpoint_save_freq=args.checkpoint_save_freq,
             )
             count = len(results)
             tier_stats[tier_name] = count
@@ -707,8 +861,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.dry_run:
         logger.info(
-            "Dry-run complete. Validate the OSFT format with your training "
-            "team before running at full volume."
+            "Dry-run complete. Send output to the training team for "
+            "OSFT format validation before running at full volume."
         )
 
     return 0

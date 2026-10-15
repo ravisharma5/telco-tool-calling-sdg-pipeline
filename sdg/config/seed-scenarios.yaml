@@ -27,6 +27,7 @@
 # materialize_seeds.py reads this file and cross-references the tool
 # subsets with the MCP Gateway's tools/list response to produce the
 # structured seed dataset sdg_hub's training flow expects.
+#
 
 tiers:
 
@@ -58,8 +59,23 @@ tiers:
       - name: single_get_nwdaf_analytics
         tool_subset: [nwdafget_nwdaf_analytics]
         description: "Get network analytics for {analytics_type}"
+        # Narrowed to NF_LOAD only. UE_MOBILITY and QOS_SUSTAINABILITY were
+        # here before, but UE_MOBILITY was directly confirmed to return
+        # empty data (HTTP 204) even with live UE/PDU traffic flowing during
+        # validation -- NF_LOAD is the only event type that ever got real
+        # data back. QOS_SUSTAINABILITY was never confirmed working either.
+        #
+        # Even NF_LOAD will keep returning no_content on a NextGCore
+        # dev-profile deployment where AMF's NGAP server never actually
+        # binds (config declares 0.0.0.0:38412, nothing is listening) -- no
+        # real or simulated gNB/UE traffic can reach the core at all in that
+        # case, so there's no per-UE or per-NF analytics data to generate.
+        # If your deployment doesn't have this gap, the other event types
+        # should work too; this list reflects what was actually verified
+        # against one specific environment, not a hard limitation of NWDAF
+        # itself.
         parameters:
-          analytics_type: [NF_LOAD, UE_MOBILITY, QOS_SUSTAINABILITY]
+          analytics_type: [NF_LOAD]
 
       - name: single_verify_device_location
         tool_subset: [camaraverify_location]
@@ -78,6 +94,39 @@ tiers:
         description: "Display BGP neighbor summary on {device}"
         parameters:
           device: [router-lab-01, router-edge-01]
+
+      - name: single_check_authentication_subscription
+        tool_subset: [udrget_authentication_subscription]
+        description: "Check authentication subscription data for {supi}"
+        parameters:
+          supi: [imsi-999700000000001, imsi-999700000000002]
+
+      # 2026-10-14: these 3 scenarios used `device_id` (ue-001/ue-002/ue-003)
+      # before, but all 3 devicestatus* tools' real inputSchema requires
+      # device_phone_number -- confirmed live via a direct gateway tools/call
+      # that device_id produces a Pydantic validation error
+      # (missing_argument: device_phone_number). ue-NNN-style values also
+      # aren't phone-number-shaped, so even the mcp_server_description
+      # grounding text was steering generation wrong. Values below confirmed
+      # live against the real tool.
+
+      - name: single_check_roaming_status
+        tool_subset: [devicestatusget_roaming_status]
+        description: "Check roaming status for {device_phone_number}"
+        parameters:
+          device_phone_number: ["+15550001000", "+15550001001", "+15550001002"]
+
+      - name: single_check_reachability_status
+        tool_subset: [devicestatusget_reachability_status]
+        description: "Check reachability status for {device_phone_number}"
+        parameters:
+          device_phone_number: ["+15550001000", "+15550001001", "+15550001002"]
+
+      - name: single_check_network_type
+        tool_subset: [devicestatusget_connected_network_type]
+        description: "Check connected network type for {device_phone_number}"
+        parameters:
+          device_phone_number: ["+15550001000", "+15550001001", "+15550001002"]
 
   # ─── Tier 2: Parallel ──────────────────────────────────────────────────
   # Independent tool calls to different domains that can run simultaneously.
@@ -107,6 +156,11 @@ tiers:
         description: "Verify device location while checking network load"
         parameters: {}
 
+      - name: parallel_roaming_and_location
+        tool_subset: [devicestatusget_roaming_status, camaraverify_location]
+        description: "Check roaming status and verify device location simultaneously"
+        parameters: {}
+
   # ─── Tier 3: Sequential ────────────────────────────────────────────────
   # Dependent tool chains where each call depends on the previous result.
   # Complexity: 3 (tool dependencies, result threading)
@@ -133,6 +187,16 @@ tiers:
       - name: sequential_alarm_to_analytics
         tool_subset: [tmf642listAlarm, nwdafget_nwdaf_analytics]
         description: "List alarms, then check network analytics to correlate with alarm source"
+        parameters: {}
+
+      - name: sequential_analytics_to_auth_check
+        tool_subset: [nwdafget_nwdaf_analytics, udrget_authentication_subscription]
+        description: "Check network analytics for a device, then verify its authentication subscription state if anomalies are found"
+        parameters: {}
+
+      - name: sequential_alarm_to_roaming_check
+        tool_subset: [tmf642listAlarm, devicestatusget_roaming_status]
+        description: "List alarms, then check roaming status for the affected device"
         parameters: {}
 
   # ─── Tier 4: Multi-Turn ────────────────────────────────────────────────
@@ -201,4 +265,24 @@ tiers:
           - camaraverify_location
           - tmf621createTroubleTicket
         description: "Monitor interface errors, investigate affected interface, check for alarms, verify device location, escalate as trouble ticket"
+        parameters: {}
+
+      - name: closed_loop_device_connectivity_investigation
+        tool_subset:
+          - tmf642listAlarm
+          - devicestatusget_roaming_status
+          - devicestatusget_reachability_status
+          - nwdafget_nwdaf_analytics
+          - tmf621createTroubleTicket
+        description: "Check for alarms, check the affected device's roaming and reachability status, correlate with network analytics, create a ticket if a fault is confirmed"
+        parameters: {}
+
+      - name: closed_loop_device_security_anomaly_investigation
+        tool_subset:
+          - tmf642listAlarm
+          - udrget_authentication_subscription
+          - camaraverify_location
+          - devicestatusget_roaming_status
+          - tmf621createTroubleTicket
+        description: "Detect a suspicious alarm, verify the device's authentication subscription is valid, check its current location and roaming status, escalate with a ticket if something looks wrong"
         parameters: {}

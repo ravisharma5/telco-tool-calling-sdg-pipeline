@@ -110,6 +110,12 @@ def generate_tier(
             "--gateway-url", gateway_url,
             "--keycloak-url", keycloak_url,
             "--client-id", client_id,
+            # Per-seed-chunk checkpointing (run-generation.py), backed by the
+            # sdg-checkpoints PVC mounted below. A fresh pod after a KFP-level
+            # retry re-enters run-generation.py, which reads back existing
+            # checkpoint_*.jsonl files and resumes from the last completed
+            # row instead of regenerating the tier from scratch.
+            "--checkpoint-dir", "/checkpoints",
         ],
     )
 
@@ -219,6 +225,17 @@ def _wire_env(task: dsl.PipelineTask) -> dsl.PipelineTask:
         secret_name=_LANGFLOW_KEY_SECRET,
         secret_key_to_env={"LANGFLOW_API_KEY": "LANGFLOW_API_KEY"},
     )
+    # If flow-training.yaml's model_config points at a hosted Gemini model
+    # (gemini/<model-name>) instead of a self-hosted vLLM endpoint, LiteLLM
+    # reads its API key from GEMINI_API_KEY automatically -- wire a secret
+    # for it the same way as the others above, e.g.:
+    #   task = kubernetes.use_secret_as_env(
+    #       task,
+    #       secret_name="gemini-api-key-sdg-pipeline",
+    #       secret_key_to_env={"GEMINI_API_KEY": "GEMINI_API_KEY"},
+    #   )
+    # Left commented rather than unconditional since it's only needed on
+    # the Gemini path -- the vLLM path (_VLLM_KEY_SECRET above) doesn't use it.
     return task
 
 
@@ -259,8 +276,54 @@ def sdg_production_pipeline(
         # stay uncached (cheap, no live-model cost, always want fresh output
         # reflecting whatever tier artifacts actually exist).
         t.set_caching_options(True)
+        # Retry on task failure: a node failure mid-tier previously killed
+        # the whole task outright with no automatic recovery, forcing a full
+        # manual resubmit. generate_tier's own checkpoint-recovery (above)
+        # already makes a fresh process attempt resume from the last
+        # completed row via the shared sdg-checkpoints PVC, so a KFP-level
+        # retry of the whole task is cheap -- it re-enters run-generation.py,
+        # which reads back existing checkpoint_*.jsonl files and continues,
+        # rather than regenerating from row 0.
+        #
+        # Delays (60s, 120s, 240s, 480s, 960s) are sized against two
+        # real-world recovery windows, not guessed: Kubernetes' own default
+        # pod-eviction/reschedule after a node goes NotReady takes ~5min (the
+        # 300s NoExecute toleration), and a MachineHealthCheck-driven node
+        # replacement takes up to ~10-15min (300s detection + provisioning/
+        # bootstrap). A naive 3-retries/30s-start policy exhausted all
+        # retries by T+210s -- entirely inside the 5min pod-reschedule
+        # window, so it could never actually survive the failure it was
+        # written for. This schedule puts retry 3 at T+7min (past the
+        # pod-reschedule window) and retry 4 at T+15min (at the node-
+        # replacement window), with retry 5 at T+31min as margin for a
+        # slower-than-usual cloud-provisioning delay.
+        #
+        # backoff_max_duration note: despite reading like a per-retry backoff
+        # cap, Argo's actual retryStrategy treats this as a ceiling on the
+        # WHOLE retry node's elapsed lifetime, counted from the very first
+        # attempt's start -- not the backoff waits between retries. Confirmed
+        # live: a run set to 1200s (20min) ran for ~3h55m before hitting a
+        # transient failure, and Argo's own node status reported "Max
+        # duration limit exceeded" and refused to spawn even a single retry,
+        # because the 20min budget had been exhausted hours earlier -- the
+        # num_retries=5 policy above never got a chance to run at all.
+        # generate_tier can run for several hours per tier, so this must
+        # cover the full realistic task lifetime, not just the backoff
+        # pauses. Set generously high (24h) so num_retries is the actual
+        # binding constraint, not this duration cap. (See main()'s
+        # post-compile patch below for a separate SDK-level clamp on this
+        # same value.)
+        t.set_retry(num_retries=5, backoff_duration="60s", backoff_factor=2.0, backoff_max_duration="86400s")
         t.set_cpu_request("250m").set_cpu_limit("1").set_memory_request("512Mi").set_memory_limit("1Gi")
         _wire_env(t)
+        # Mount the checkpoint PVC (sdg/openshift/sdg-checkpoints-pvc.yaml,
+        # applied separately -- not created by this pipeline) so
+        # run-generation.py's --checkpoint-dir survives a pod restart. A
+        # single RWO PVC is safe to share across all 5 sequential tier
+        # tasks: they're chained via .after() below, so KFP never has two of
+        # these pods running (and therefore mounting this PVC) at the same
+        # time.
+        kubernetes.mount_pvc(t, pvc_name="sdg-checkpoints", mount_path="/checkpoints")
         # Sequential on purpose -- see module docstring. Each tier has no
         # data dependency on the previous one; .after() is a pure ordering
         # constraint so all 5 don't hit the shared vLLM/Langflow backend
@@ -314,6 +377,26 @@ def main() -> None:
     args = parser.parse_args()
 
     compiler.Compiler().compile(sdg_production_pipeline, args.output)
+
+    # Work around kfp==2.9.0's PipelineTask.set_retry() hard-clamping
+    # backoff_max_duration to 3600s regardless of the value passed in
+    # (kfp/dsl/structures.py: `min(convert_duration_to_seconds(backoff_max_duration),
+    # 3600)`) -- confirmed via source read, not a guess. This is a client-side
+    # SDK limit, not an Argo platform one: Argo's own
+    # retryStrategy.backoff.maxDuration is a plain duration string with no
+    # such cap. Confirmed live that the 1hr clamp makes retries useless in
+    # practice: generate_tier routinely runs 3-4+ hours per tier, and a run
+    # capped at 3600s hit a transient failure at ~3h55m with Argo reporting
+    # "Max duration limit exceeded" and refusing to spawn even one retry,
+    # because the budget had been exhausted hours earlier. Patch the
+    # compiled IR directly post-compile to the real intended value (the
+    # generate_tier.set_retry() call above) -- Argo itself accepts this fine.
+    with open(args.output) as f:
+        compiled_ir = f.read()
+    compiled_ir = compiled_ir.replace("backoffMaxDuration: 3600s", "backoffMaxDuration: 86400s")
+    with open(args.output, "w") as f:
+        f.write(compiled_ir)
+
     print(f"Compiled pipeline IR written to {args.output}")
 
     if args.submit:

@@ -19,36 +19,43 @@
 # "${VLLM_API_KEY}" which will fail at runtime.
 
 # ─── Teacher Model ──────────────────────────────────────────────────────────
-# LiteLLM provider prefix tells sdg_hub's LLMChatBlock to route API calls
-# to the vLLM OpenAI-compatible endpoint.
+# LiteLLM provider prefix tells sdg_hub's LLMChatBlock which endpoint to
+# route API calls to. This is a separate path from Langflow's own
+# agent/provider config (set inside Langflow itself) -- generate_questions/
+# score_* LLMChatBlocks call the model directly via LiteLLM, bypassing
+# Langflow entirely. See "Two places the model is configured" in the README.
 #
-# model must be your serving endpoint's actual served_model_name, not
-# necessarily the base model's own name -- check your vLLM startup log's
+# Second production run used a hosted API instead of the self-hosted Gemma
+# 4 the first run used (see "Second production run" in the README for the
+# tool-coverage difference this made). Switching is a one-line change:
+# `model: gemini/<model-name>` plus GEMINI_API_KEY in the environment --
+# LiteLLM reads that env var automatically, no credential field belongs in
+# this file for it. I tried Vertex AI's Gemini first and hit a real IAM
+# wall (service account had zero role bindings and I lacked setIamPolicy to
+# fix it myself) -- the Gemini Developer API (AI Studio) sidesteps GCP IAM
+# entirely, which is why that's the path below.
+#
+# If you're pointing this at a self-hosted vLLM endpoint instead: model
+# must be your serving endpoint's actual served_model_name, not necessarily
+# the base model's own name -- check your vLLM startup log's
 # served_model_name value and test with a direct chat/completions call if
-# this 404s. This is a separate path from Langflow's own agent/provider
-# config (set inside Langflow itself), since generate_questions/score_*
-# LLMChatBlocks call the model directly via LiteLLM, bypassing Langflow
-# entirely.
+# this 404s. Use the `hosted_vllm/<model-name>` prefix and set `api_base`/
+# `api_key` to your endpoint (`VLLM_API_BASE`/`VLLM_API_KEY` below).
 
 model_config:
-  model: hosted_vllm/redhataigemma-4-31b-it
+  model: "${SDG_TEACHER_MODEL:-gemini/gemini-3.8-flash}"
   api_key: "${VLLM_API_KEY}"
   api_base: "${VLLM_API_BASE:-http://your-model-endpoint.example.com/v1}"
-  # History: this was capped at 1024 then 350 to try to dodge a 504 we
-  # were hitting on score_question_quality. Root cause turned out to be an
-  # AWS Classic ELB's idle-connection timeout -- non-streaming responses
-  # send zero bytes until the full completion is ready, and at vLLM's slow
-  # live throughput (10-37 tok/s) that exceeded the ELB's idle window
-  # regardless of max_tokens (confirmed: even 350 tokens still 504'd).
-  # Real fix was sdg/lib/streaming_llm_chat_block.py -- every LLMChatBlock
-  # now streams internally, so bytes flow within seconds of the first token
-  # and the ELB timeout no longer applies, independent of response length.
-  # max_tokens=350 then became actively harmful on its own: the quality-
-  # check prompt demands detailed reasoning before each of 6 rating tags,
-  # and 350 tokens truncates before any closing tag appears, so
-  # parse_quality_score's TagParserBlock finds nothing and the flow raises
-  # EmptyDatasetError. Raised back up to give full structured responses
-  # room to complete.
+  # History: max_tokens was capped at 1024 then 350 under the original
+  # self-hosted vLLM setup to dodge a 504 that turned out to be a load
+  # balancer idle-timeout issue (non-streaming responses send zero bytes
+  # until the full completion is ready), fixed by making every LLMChatBlock
+  # stream internally -- see sdg/lib/streaming_llm_chat_block.py. Left at
+  # 2048 here since the quality-check prompt (detailed reasoning before
+  # each of 6 rating tags) still needs room to complete without truncating
+  # before its closing tag, which would make parse_quality_score's
+  # TagParserBlock find nothing and raise EmptyDatasetError -- that failure
+  # mode isn't specific to any one model.
   max_tokens: 2048
 
 # ─── Agent Framework ────────────────────────────────────────────────────────
