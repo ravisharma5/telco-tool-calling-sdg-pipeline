@@ -59,9 +59,73 @@ works. `sdg/config/seed-scenarios.yaml` assumes these are present:
 
 An OpenAI-compatible or a chat completions endpoint with function calling. I used a self-hosted Gemma 4 31B on vLLM. A hosted API such as Gemini works too. The model split is described further down.
 
-### Langflow
+### Langflow (the agent)
 
-Langflow is the agent that calls the tools. `sdg_hub`'s `AgentBlock` talks to it. The system prompt is stored in Langflow. Paste `sdg/config/langflow-agent-system-prompt.md` into your Agent component's `system_prompt` field to start from the same prompt this pipeline used — see "One missing prompt line" under "What I learned" for a telecom-specific addition I tried there that didn't actually hold up, so you don't repeat the experiment.
+The teacher model and the agent are two different things. `model_config` in
+`flow-training.yaml` handles question generation and quality scoring, and
+never talks to the MCP Gateway. The actual tool-calling conversation,
+discovering tools, deciding which to call, executing them, building the
+trajectory, runs through Langflow, which `sdg_hub`'s `AgentBlock` delegates
+to. Langflow needs its own model configured too, separately from
+`model_config` — nothing stops you from pointing it at the same self-hosted
+model you're using as the teacher, and that's the simplest way to start.
+
+None of this needs OpenShift. I ran Langflow as a plain StatefulSet on
+OpenShift because that's what the rest of this project sat on, but Langflow
+itself is just a regular Python app with no OpenShift-specific dependency.
+The standard options work as-is on any VM or Kubernetes cluster:
+
+```bash
+# Local process or VM
+pip install langflow -U
+langflow run
+
+# Or as a container
+docker run -p 7860:7860 langflowai/langflow:latest
+```
+
+On your own Kubernetes cluster, that's a plain `Deployment` + `Service`, no
+`Route` and no special security context needed. Two env vars actually
+mattered in this project once real load showed up, worth setting from the
+start instead of hitting them later:
+
+- `LANGFLOW_DATABASE_URL` — Langflow defaults to SQLite on local disk, which
+  works fine for a single pod but won't survive a reschedule losing its
+  volume, and can't be shared if you ever want more than one replica.
+  Point it at Postgres instead once this matters to you.
+- `LANGFLOW_NUM_WORKERS` — this, not CPU or memory, turned out to be the
+  real concurrency ceiling. Raising `GENERATION_MAX_CONCURRENCY` in
+  `run-generation.py` without raising this in lockstep just queues the
+  extra requests past the connector's timeout. See "The slow part ignores
+  max_concurrency" under "What I learned" for how this was found.
+
+Once Langflow is running:
+
+1. Log in and import `sdg/config/langflow-flow-backup.json` — the actual
+   flow this pipeline was built against, Agent component, MCP Tools
+   component, and system prompt included, so you're not building it from a
+   blank canvas. It ships with a placeholder gateway URL
+   (`https://your-mcp-gateway.example.com/mcp`); point the MCP Tools
+   component at your own gateway instead.
+2. Point the model component at your own teacher model endpoint and API
+   key. The flow's default references the self-hosted vLLM model this
+   project used (`redhataigemma-4-31b-it`) — swap it for yours.
+3. Grab the flow's ID from the Langflow UI (it's in the URL once the flow
+   is open) and build `LANGFLOW_URL` as
+   `http://<your-langflow-host>:7860/api/v1/run/<flow-id>`. Create an API
+   key under Langflow's settings for `LANGFLOW_API_KEY`.
+4. Verify the whole path end to end before running anything real:
+   `sdg/scripts/verify-langflow-mcp.sh` does the MCP session handshake
+   against your gateway, confirms Langflow can discover its tools, and
+   confirms it can actually call one.
+
+The system prompt is already in the flow backup above, but if you're
+writing your own from scratch, start from
+`sdg/config/langflow-agent-system-prompt.md` — and read "One missing prompt
+line" under "What I learned" first. A telecom-specific addition I tried
+there looked like a clean win on one test question and then broke three
+previously-reliable scenarios elsewhere, so don't assume a prompt tweak
+that fixes one gap is free.
 
 ## Deployment
 
@@ -155,6 +219,32 @@ python3 -m sdg.scripts.run-multiturn-followup \
 Output goes to `sdg/data/delivery/{single-turn,multi-turn}.jsonl`.
 
 If `run-generation.py` dies partway, start again with `--tiers` set to whatever is left. That's fine for a dry run. It gets old at full volume.
+
+## Dry run
+
+Run this before anything real, especially the first time you've pointed the
+pipeline at a new teacher model, a new agent, or a new gateway:
+
+```bash
+python3 -m sdg.scripts.run-generation --dry-run --output-dir sdg/data/raw/dry-run
+```
+
+Ten examples, same flow as a full run, every step included: seed
+materialization, exploration, question generation, quality scoring, the
+actual tool-calling trajectory. It's cheap, and it's a much better place to
+find a broken agent connection, a tool-calling format mismatch with your
+specific model, or a quality-scoring prompt that doesn't fit your model's
+token budget, than three hours into a full tier. "Stream if a load balancer
+is in front of the model" and "Two places the model is configured" under
+"What I learned" below are both the kind of thing a dry run surfaces fast —
+worth reading either way, but especially if your dry run doesn't come back
+clean.
+
+A dry run finishing without errors doesn't mean the output is good, only
+that nothing crashed. Actually read the 10 rows it produces before trusting
+it. Worth a second look at `run-evaluation.py`'s output on the same sample,
+since this is also the checkpoint where a tool-coverage or OSFT-format
+problem is cheapest to catch.
 
 ## Example run
 
@@ -421,9 +511,11 @@ If you're setting up your own Langflow agent: check `tool_coverage_report.py`'s 
 
 For a scenario with a known `tool_subset`, `run-generation.py` resamples up to 3 times when a trajectory misses a required tool. After that it writes the row to `*_coverage_failed.jsonl` and moves on. Run `tool_coverage_report.py` on the output. A run can look fine by example count while a few tools are absent from all of it.
 
-### The slow part ignores max_concurrency
+### The slow part ignores max_concurrency (until you find the real knob)
 
-`LLMChatBlock` steps (question generation, quality judging) honor `max_concurrency`. The `AgentBlock` steps that call tools didn't, in my testing. They ran one after another regardless of the setting. With one self-hosted replica, a curriculum tier took about 2 to 3.5 hours.
+`LLMChatBlock` steps (question generation, quality judging) honor `max_concurrency`. The `AgentBlock` steps that call tools looked like they didn't, in early testing — they ran one after another regardless of the setting, and a curriculum tier took 2 to 3.5 hours with one self-hosted model replica.
+
+The real cause wasn't `AgentBlock` ignoring concurrency, it was Langflow itself. Langflow runs as a single-replica app backed by its own database (SQLite by default, Postgres if you've pointed `LANGFLOW_DATABASE_URL` at one) — it can't be horizontally scaled the normal way, a second replica would start with an empty flow and no tools configured. What actually controls how many requests it handles at once is `LANGFLOW_NUM_WORKERS`, a separate setting from `GENERATION_MAX_CONCURRENCY`. Confirmed live with `oc adm top`: at `GENERATION_MAX_CONCURRENCY=8` and the default worker count, Langflow was using a small fraction of its CPU limit, nowhere near compute-bound, meaning the worker count was the actual ceiling, not resources. Raise both together — `GENERATION_MAX_CONCURRENCY` in `run-generation.py` and `LANGFLOW_NUM_WORKERS` on however you're running Langflow — or the extra requests just queue up past the connector's timeout instead of actually running concurrently.
 
 ### Two places the model is configured
 
@@ -438,6 +530,34 @@ If a run looks weak, try the stronger model on the scenarios that are actually f
 `sdg_hub`'s `LLMChatBlock` sends every call through LiteLLM's `acompletion()`. That's how the block is built, even when the endpoint already speaks OpenAI's API. The `hosted_vllm/<model-name>` prefix tells LiteLLM to forward the request to `api_base` as-is. Set `api_base` to whatever fronts the model: a gateway proxy, vLLM, anything serving `/v1/chat/completions`.
 
 I haven't checked whether Langflow's Agent component also goes through LiteLLM, or calls an OpenAI-compatible endpoint on its own. Look there if you want LiteLLM off that path.
+
+## Scaling to more samples
+
+`seed-scenarios.yaml` has 47 total seeds after parameter expansion (28
+single_tool, 5 parallel, 6 sequential, 3 multi_turn, 5 closed_loop). At
+`multiply_tool_rows.num_samples=20`, a full production run yielded 356 final
+rows after quality and tool-coverage filtering — about 7.6 usable rows per
+seed.
+
+If you just want more volume, there are two separate knobs, and they're not
+interchangeable:
+
+- `sdg/config/flow-training.yaml`'s `runtime_params.multiply_tool_rows.num_samples`
+  controls how many resampled candidates each seed produces before
+  filtering. Output scales roughly linearly with this, but only roughly —
+  it's resampling the same seed, not writing new questions.
+- `sdg/config/seed-scenarios.yaml` is where real diversity comes from: more
+  scenarios, more parameter combinations, more tool subsets per tier.
+
+Don't try to hit a big target by cranking `multiply_tool_rows.num_samples`
+alone. Getting from 356 to, say, 20,000 that way means pushing it past
+1,000 — more than 50x anything this pipeline has actually been run at.
+Past a certain point you're also just resampling the same 47 narrow
+templates hundreds of times each, which buys very little real diversity no
+matter how cheap each sample is. Grow the seed catalog first, then raise
+the multiplier a moderate amount on top of that, and budget real wall-clock
+time for teacher-model throughput at that concurrency — every run so far
+has been bottlenecked there, not by infrastructure.
 
 ## Troubleshooting
 

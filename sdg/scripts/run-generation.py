@@ -342,7 +342,21 @@ def _load_seed_dataframe(seeds_path: Path, tiers: list[str] | None = None):
 # matches the request concurrency. Also raised request-level timeout to
 # 300s (flow-training.yaml) since the earlier revert. Watch the first tier
 # for a repeat of the same failure mode before trusting this long-term.
-GENERATION_MAX_CONCURRENCY = 8
+#
+# 2026-10-15: raised 8 -> 16 ahead of a longer, higher-volume run
+# (multiply_tool_rows.num_samples bumped 20 -> ~60-80 the same day). Checked
+# first this time instead of guessing: `oc adm top` on langflow-service
+# during the 10-13 fix showed only ~21m CPU used out of an 8-core limit at
+# concurrency=8 -- nowhere near compute-bound, so the 8-worker ceiling
+# itself (not resource contention) was what capped real concurrency. Raised
+# LANGFLOW_NUM_WORKERS 8 -> 16 in lockstep again (same lesson as 10-13:
+# raising this without matching the worker count just queues the excess
+# past the connector's timeout) plus a proportional resource bump on the
+# StatefulSet. Also added 429 to retrying_http_client.py's retry predicate
+# before this -- the existing 5xx-only retry doesn't cover a hosted model
+# API rate-limit response, which is a real risk at higher request volume
+# that wasn't a concern against a self-hosted vLLM endpoint.
+GENERATION_MAX_CONCURRENCY = 16
 
 
 def _generate_once(

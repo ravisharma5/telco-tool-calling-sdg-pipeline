@@ -42,6 +42,13 @@ class TestIsRetriablePredicate:
         exc = httpx.HTTPStatusError("boom", request=response.request, response=response)
         assert _is_retriable(exc) is False
 
+    def test_429_status_is_retriable(self) -> None:
+        """A rate-limit response from a hosted model API is transient --
+        added alongside the GENERATION_MAX_CONCURRENCY bump to 16."""
+        response = httpx.Response(429, request=httpx.Request("POST", "http://x"))
+        exc = httpx.HTTPStatusError("boom", request=response.request, response=response)
+        assert _is_retriable(exc) is True
+
     def test_unrelated_exception_is_not_retriable(self) -> None:
         assert _is_retriable(ValueError("unrelated")) is False
 
