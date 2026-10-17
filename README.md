@@ -357,6 +357,34 @@ as before the teacher swap — a different, more fundamental finding than the
 first run's 10, not a regression from it. Full story below, including how 7
 of those 0 became real examples anyway.
 
+## Scaling to more samples
+
+`seed-scenarios.yaml` has 47 total seeds after parameter expansion (28
+single_tool, 5 parallel, 6 sequential, 3 multi_turn, 5 closed_loop). At
+`multiply_tool_rows.num_samples=20`, a full production run yielded 356 final
+rows after quality and tool-coverage filtering — about 7.6 usable rows per
+seed.
+
+If you just want more volume, there are two separate knobs, and they're not
+interchangeable:
+
+- `sdg/config/flow-training.yaml`'s `runtime_params.multiply_tool_rows.num_samples`
+  controls how many resampled candidates each seed produces before
+  filtering. Output scales roughly linearly with this, but only roughly —
+  it's resampling the same seed, not writing new questions.
+- `sdg/config/seed-scenarios.yaml` is where real diversity comes from: more
+  scenarios, more parameter combinations, more tool subsets per tier.
+
+Don't try to hit a big target by cranking `multiply_tool_rows.num_samples`
+alone. Getting from 356 to, say, 20,000 that way means pushing it past
+1,000 — more than 50x anything this pipeline has actually been run at.
+Past a certain point you're also just resampling the same 47 narrow
+templates hundreds of times each, which buys very little real diversity no
+matter how cheap each sample is. ***Grow the seed catalog first(You can ask your favorite model to generate more scenarios)***, then raise
+the multiplier a moderate amount on top of that, and budget real wall-clock
+time for teacher-model throughput at that concurrency — every run so far
+has been bottlenecked there, not by infrastructure.
+
 ### multi_turn was never actually multi-turn
 
 I went looking for why `multi_turn` dropped from 10 to 0 and found something
@@ -530,34 +558,6 @@ If a run looks weak, try the stronger model on the scenarios that are actually f
 `sdg_hub`'s `LLMChatBlock` sends every call through LiteLLM's `acompletion()`. That's how the block is built, even when the endpoint already speaks OpenAI's API. The `hosted_vllm/<model-name>` prefix tells LiteLLM to forward the request to `api_base` as-is. Set `api_base` to whatever fronts the model: a gateway proxy, vLLM, anything serving `/v1/chat/completions`.
 
 I haven't checked whether Langflow's Agent component also goes through LiteLLM, or calls an OpenAI-compatible endpoint on its own. Look there if you want LiteLLM off that path.
-
-## Scaling to more samples
-
-`seed-scenarios.yaml` has 47 total seeds after parameter expansion (28
-single_tool, 5 parallel, 6 sequential, 3 multi_turn, 5 closed_loop). At
-`multiply_tool_rows.num_samples=20`, a full production run yielded 356 final
-rows after quality and tool-coverage filtering — about 7.6 usable rows per
-seed.
-
-If you just want more volume, there are two separate knobs, and they're not
-interchangeable:
-
-- `sdg/config/flow-training.yaml`'s `runtime_params.multiply_tool_rows.num_samples`
-  controls how many resampled candidates each seed produces before
-  filtering. Output scales roughly linearly with this, but only roughly —
-  it's resampling the same seed, not writing new questions.
-- `sdg/config/seed-scenarios.yaml` is where real diversity comes from: more
-  scenarios, more parameter combinations, more tool subsets per tier.
-
-Don't try to hit a big target by cranking `multiply_tool_rows.num_samples`
-alone. Getting from 356 to, say, 20,000 that way means pushing it past
-1,000 — more than 50x anything this pipeline has actually been run at.
-Past a certain point you're also just resampling the same 47 narrow
-templates hundreds of times each, which buys very little real diversity no
-matter how cheap each sample is. Grow the seed catalog first, then raise
-the multiplier a moderate amount on top of that, and budget real wall-clock
-time for teacher-model throughput at that concurrency — every run so far
-has been bottlenecked there, not by infrastructure.
 
 ## Troubleshooting
 
