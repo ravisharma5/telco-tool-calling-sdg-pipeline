@@ -28,14 +28,28 @@ Two things worth knowing before you dive in:
 - The model named in `sdg/config/flow-training.yaml` and the model that chooses tools can be different. See "Two places the model is configured".
 - The scripts are plain Python. I ran them on OpenShift AI / Kubeflow Pipelines (Option A), and I'd do that again for a real curriculum. Option B is the same scripts on a laptop, which is enough for a first look.
 
-## What you need
+## Full environment setup
 
-### MCP Gateway
-The gateway has to front the domain MCP servers. I used
-[this gateway + server set](https://github.com/ravisharma5/telco-mcp-servers-and-simulators) --
-deployment manifests, the MCP servers themselves, and the Nokia SR Linix lab
-mcp-telecom talks to -- but any gateway fronting the same tool domains
-works. `sdg/config/seed-scenarios.yaml` assumes these are present:
+Three separate things have to be up and talking to each other before the
+"Deployment" section below does anything useful: the MCP Gateway (and
+Keycloak behind it), a teacher model, and the Langflow agent. None of them
+live in this repo's `sdg/` package — `sdg/` is just the generation and
+evaluation scripts. Get these three running and verified, in this order,
+before touching `run-generation.py`.
+
+### Phase 1: MCP Gateway + Keycloak
+
+The gateway has to front the domain MCP servers, with Keycloak in front for
+auth. I used [this gateway + server set](https://github.com/ravisharma5/telco-mcp-servers-and-simulators)
+— deployment manifests, the MCP servers themselves, Keycloak, and the Nokia
+SR Linux lab mcp-telecom talks to. Follow that repo's own "Deploy order"
+section end to end; don't duplicate it here. It already creates the OIDC
+client this pipeline needs (`sdg-pipeline`, `client_credentials` grant) as
+part of `configure-keycloak.sh` — note down the client ID/secret it
+produces, you'll need them below.
+
+Any gateway fronting the same tool domains works, not just that one.
+`sdg/config/seed-scenarios.yaml` assumes these are present:
 
 - TMF642 (alarms)
 - TMF628 (performance / measurement jobs)
@@ -44,22 +58,33 @@ works. `sdg/config/seed-scenarios.yaml` assumes these are present:
 - CAMARA (device location)
 - a device-layer server (interfaces, BGP, show commands)
 
-  `materialize_seeds.py` resolves every `tool_subset` entry against your
-  gateway's live `tools/list`, and it **fails loudly** if a name doesn't
-  resolve, on purpose, so a naming mismatch surfaces immediately instead of
-  quietly producing broken seeds you don't notice three steps later. Only
-  have some of these domains? Trim `seed-scenarios.yaml` to match, or write
-  your own scenarios against your own tools. Auth is JWT over MCP Streamable
-  HTTP, `client_credentials` grant against any OIDC provider (I used
-  Keycloak).
+Only have some of these domains? Trim `seed-scenarios.yaml` to match, or
+write your own scenarios against your own tools.
 
-- **A teacher model** behind an OpenAI-compatible or a chat completions endpoint with function calling. I ran a self-hosted Gemma 4 31B on vLLM. Anything LiteLLM supports should work, including a hosted API like Gemini — more on that further down.
+**Verify before moving on**: get a token from Keycloak via
+`client_credentials`, call the gateway's `tools/list` with it, confirm your
+domains show up. `materialize_seeds.py` (step 1 of "Deployment" below) does
+exactly this and **fails loudly** if a `tool_subset` name doesn't resolve —
+by design, so a naming mismatch surfaces immediately instead of quietly
+producing broken seeds you don't notice three steps later — but it's worth
+checking with a plain `curl` first so you know whether a failure there is
+the gateway or the pipeline's own config.
 
-### Teacher model
+### Phase 2: teacher model
 
-An OpenAI-compatible or a chat completions endpoint with function calling. I used a self-hosted Gemma 4 31B on vLLM. A hosted API such as Gemini works too. The model split is described further down.
+An OpenAI-compatible or chat-completions endpoint with function calling. I
+ran a self-hosted Gemma 4 31B on vLLM; anything LiteLLM supports should
+work, including a hosted API like Gemini. More on the exact tradeoffs
+further down in "Two places the model is configured."
 
-### Langflow (the agent)
+**Verify before moving on**: a plain `curl` to the endpoint's
+`/v1/chat/completions` with a `tools` parameter set, confirming it returns
+a proper `tool_calls` response, not just plain text. This is also where
+you'd catch a `max_tokens` that's too low for a reasoning model before it
+costs you a wasted pipeline run — see "Stream if a load balancer is in
+front of the model" under "What I learned."
+
+### Phase 3: Langflow (the agent)
 
 The teacher model and the agent are two different things. `model_config` in
 `flow-training.yaml` handles question generation and quality scoring, and
@@ -126,6 +151,15 @@ line" under "What I learned" first. A telecom-specific addition I tried
 there looked like a clean win on one test question and then broke three
 previously-reliable scenarios elsewhere, so don't assume a prompt tweak
 that fixes one gap is free.
+
+### Phase 4: run the pipeline
+
+Once `verify-langflow-mcp.sh` passes, everything external to this repo is
+up: Gateway, Keycloak, teacher model, agent. The rest is this repo's own
+scripts, covered in "Deployment" below. Run a `--dry-run` before anything
+else — see "Dry run" further down for why, it catches exactly the kind of
+problem that's expensive to find three hours into a full tier instead of
+in a 10-example test.
 
 ## Deployment
 
@@ -380,10 +414,12 @@ alone. Getting from 356 to, say, 20,000 that way means pushing it past
 1,000 — more than 50x anything this pipeline has actually been run at.
 Past a certain point you're also just resampling the same 47 narrow
 templates hundreds of times each, which buys very little real diversity no
-matter how cheap each sample is. ***Grow the seed catalog first(You can ask your favorite model to generate more scenarios)***, then raise
-the multiplier a moderate amount on top of that, and budget real wall-clock
-time for teacher-model throughput at that concurrency — every run so far
-has been bottlenecked there, not by infrastructure.
+matter how cheap each sample is. Grow the seed catalog first (an LLM can
+draft new scenarios for `seed-scenarios.yaml` reasonably well, you still
+need to review them), then raise the multiplier a moderate amount on top of
+that, and budget real wall-clock time for teacher-model throughput at that
+concurrency — every run so far has been bottlenecked there, not by
+infrastructure.
 
 ### multi_turn was never actually multi-turn
 
