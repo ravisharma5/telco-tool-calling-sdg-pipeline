@@ -32,7 +32,7 @@ Two things worth knowing before you dive in:
 
 ### MCP Gateway
 The gateway has to front the domain MCP servers. I used
-[this gateway + server set](https://github.com/ravisharma5/telco-mcp-servers-and-simulators-share) --
+[this gateway + server set](https://github.com/ravisharma5/telco-mcp-servers-and-simulators) --
 deployment manifests, the MCP servers themselves, and the Nokia SR Linix lab
 mcp-telecom talks to -- but any gateway fronting the same tool domains
 works. `sdg/config/seed-scenarios.yaml` assumes these are present:
@@ -473,7 +473,7 @@ mcp/camara/specs/camara_location_retrieval.yaml
 ```
 
 `osft_validation.py` needs that OpenAPI file for its tool-output schema check. Right now only `camararetrieve_location` has a verified response-schema mapping. The spec is a public CAMARA document, included so the check works without extra setup. The MCP servers and the gateway are outside this repo -- see
-[telco-mcp-servers-and-simulators-share](https://github.com/ravisharma5/telco-mcp-servers-and-simulators-share).
+[telco-mcp-servers-and-simulators](https://github.com/ravisharma5/telco-mcp-servers-and-simulators).
 
 ## What I learned running this
 
