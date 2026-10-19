@@ -9,7 +9,21 @@ vendored here rather than imported, with only the two functions actually
 needed (normalize_tool_trace, extract_tool_names). Used by
 tool_coverage_report.py to determine which tools a generated trajectory
 actually called, for comparison against each seed scenario's intended
-tool_subset (sdg/config/seed-scenarios.yaml).
+tool_subset (sdg/config/seed-scenarios.yaml), and -- since #1 -- by
+run-evaluation.py's column mapping, feeding serialize_osft.py's OSFT
+serialization directly.
+
+Deviated from the vendored upstream in one place (the "role": "tool" branch
+of normalize_tool_trace -- see its docstring) to fix a real bug found after
+#1 landed: the raw `content` field on a tool-role message is itself a
+JSON-encoded string of the full LangChain ToolMessage dict (additional_kwargs,
+response_metadata, artifact, tool_call_id, status, and the real backend
+response all mixed together). Storing that raw string as `output` defeats
+serialize_osft.py's own _extract_tool_output_content(), which exists
+specifically to strip that bookkeeping down to the real response -- it
+short-circuits on any string input and returns it unprocessed. Parsing one
+level of JSON here, before handing off to serialize_osft.py, is what lets
+that existing stripping logic actually do its job.
 """
 from __future__ import annotations
 
@@ -61,6 +75,19 @@ def normalize_tool_trace(raw_trace: list[dict] | str) -> list[dict]:
         elif entry.get("role") == "tool":
             tc_id = entry.get("tool_call_id")
             content = entry.get("content", "")
+            # Confirmed live (#1 follow-up): this is a JSON-encoded string of
+            # the full LangChain ToolMessage dict, not the bare backend
+            # response -- one level of parsing here lets
+            # _extract_tool_output_content() (serialize_osft.py) strip it
+            # down to the real response instead of short-circuiting on a
+            # string and passing the whole blob through untouched. Falls
+            # back to the raw string if it's genuinely not JSON (e.g. a
+            # plain-text tool error), matching the prior behavior.
+            if isinstance(content, str):
+                try:
+                    content = json.loads(content)
+                except (json.JSONDecodeError, TypeError):
+                    pass
             if tc_id and tc_id in pending:
                 pending[tc_id]["output"] = content
             elif cleaned and "output" not in cleaned[-1]:
