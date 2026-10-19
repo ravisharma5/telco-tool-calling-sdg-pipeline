@@ -45,7 +45,7 @@ from sdg.lib.osft_validation import validate_osft_line, validate_osft_file
 # Tool-trace column name -- same constant tool_coverage_report.py and the
 # rejection-sampling gate already rely on. Reused here (rather than
 # re-guessing) for COLUMN_MAP below.
-from sdg.lib.trace_utils import DEFAULT_TRACE_COLUMN
+from sdg.lib.trace_utils import DEFAULT_TRACE_COLUMN, normalize_tool_trace
 
 logger = logging.getLogger(__name__)
 
@@ -153,6 +153,27 @@ def _map_columns(row: dict, row_index: int) -> dict:
                 "Row %d: tool_trace is not valid JSON, keeping as-is",
                 row_index,
             )
+
+    # Normalize the raw agent trace into the {name, input, output} canonical
+    # shape serialize_osft expects. Without this, the serializer reads
+    # entry["name"]/["input"]/["output"] off the raw role/tool_calls/content
+    # entries and emits null names + empty "{}" args + empty "{}" outputs.
+    if isinstance(mapped.get("tool_trace"), list):
+        mapped["tool_trace"] = normalize_tool_trace(mapped["tool_trace"])
+
+    # Genuine multi-turn rows (multi_turn / closed_loop) carry their own
+    # per-turn traces in 'turns', which the flat-trace normalization above
+    # does not reach. Normalize each turn's trace the same way.
+    if isinstance(mapped.get("turns"), list):
+        for turn in mapped["turns"]:
+            turn_trace = turn.get("tool_trace")
+            if isinstance(turn_trace, str):
+                try:
+                    turn_trace = json.loads(turn_trace)
+                except (json.JSONDecodeError, ValueError):
+                    continue
+            if isinstance(turn_trace, list):
+                turn["tool_trace"] = normalize_tool_trace(turn_trace)
 
     # Ensure tools is a list (may be JSON string from sdg_hub)
     if isinstance(mapped.get("tools"), str):
