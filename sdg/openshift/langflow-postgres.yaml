@@ -1,0 +1,118 @@
+# PostgreSQL backend for Langflow, replacing its default SQLite-on-PVC setup.
+#
+# Langflow's own data (most critically, the MCP Tools component's gateway
+# URL, which tends to get hand-patched after cluster cutovers) lives only
+# in a single-pod SQLite file with no reconstruction script by default,
+# unlike Keycloak's realm (recoverable via a config script elsewhere in
+# this project). A lost Langflow pod/PVC would mean manually rebuilding the
+# flow from scratch with no automated path -- mitigated here by committing
+# a flow export (sdg/config/langflow-flow-backup.json) as a source of
+# truth, and separately moving storage off SQLite's single-process-file
+# model so Langflow itself could eventually run more than one replica if
+# needed.
+#
+# Uses a real PVC (not emptyDir) so data survives a pod reschedule.
+#
+# Deliberately does NOT add a control-plane node-affinity preference --
+# tried that on a similar Postgres-backed service once, then reverted after
+# confirming it was actively counterproductive: on a cluster where the one
+# control-plane node is also a heavily-loaded worker (GPU scheduling, other
+# pipeline components), the affinity pinned the pod onto that already-busy
+# node (93% CPU requests) when the scheduler would otherwise have picked a
+# near-idle one (10%). Check actual per-node headroom on your own cluster
+# before adding a placement preference like this -- it doesn't generalize
+# across cluster topologies.
+#
+# Resources and POSTGRESQL_MAX_CONNECTIONS=300 below are sized for 8
+# concurrent Langflow worker processes (LANGFLOW_NUM_WORKERS=8), each
+# potentially holding its own SQLAlchemy connection pool -- the sclorg
+# image's default max_connections=100 is a real risk of exhaustion under
+# full concurrency, not just a theoretical one. If you run a different
+# worker count, watch actual connection count
+# (`SELECT count(*) FROM pg_stat_activity`) and pod CPU/mem under a real
+# run before assuming this sizing holds.
+#
+# storageClassName below (gp3-csi) is an AWS EBS CSI example -- swap for
+# whatever your cluster provides.
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: langflow-postgres-data
+  namespace: <your-namespace>
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 5Gi
+  storageClassName: gp3-csi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: langflow-postgres
+  namespace: <your-namespace>
+  labels:
+    app: langflow-postgres
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate  # RWO PVC -- a rolling update would deadlock trying to
+                     # start a second pod before the first releases the volume.
+  selector:
+    matchLabels:
+      app: langflow-postgres
+  template:
+    metadata:
+      labels:
+        app: langflow-postgres
+    spec:
+      containers:
+      - name: postgres
+        image: registry.redhat.io/rhel9/postgresql-16:latest
+        ports:
+        - containerPort: 5432
+        env:
+        - name: POSTGRESQL_USER
+          valueFrom:
+            secretKeyRef:
+              name: langflow-db-secret
+              key: username
+        - name: POSTGRESQL_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: langflow-db-secret
+              key: password
+        - name: POSTGRESQL_DATABASE
+          value: langflow
+        - name: POSTGRESQL_MAX_CONNECTIONS
+          value: "300"
+        volumeMounts:
+        - name: data
+          mountPath: /var/lib/pgsql/data
+        resources:
+          requests:
+            cpu: 500m
+            memory: 1Gi
+          limits:
+            cpu: "2"
+            memory: 2Gi
+      volumes:
+      - name: data
+        persistentVolumeClaim:
+          claimName: langflow-postgres-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: langflow-postgres
+  namespace: <your-namespace>
+  labels:
+    app: langflow-postgres
+spec:
+  selector:
+    app: langflow-postgres
+  ports:
+  - port: 5432
+    targetPort: 5432
+  type: ClusterIP

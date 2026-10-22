@@ -124,6 +124,18 @@ start instead of hitting them later:
   extra requests past the connector's timeout. See "The slow part ignores
   max_concurrency" under "What I learned" for how this was found.
 
+If you're on OpenShift/Kubernetes and would rather install via Helm than
+hand-write a Deployment, `langflow-ide` is a published chart and that's
+actually what this project runs in production. The two env vars above,
+plus the resource sizing that held up under real load, are captured as a
+values file: `sdg/openshift/langflow-values.yaml`, with the full
+`helm install`/`helm upgrade` commands in its header comment. It also
+needs `sdg/openshift/langflow-postgres.yaml` and
+`create-langflow-db-secret.sh` for the external Postgres it points at.
+The chart has no `secretKeyRef` support for the Langflow superuser
+password or encryption key, so those two are generated fresh and passed
+via `--set` at install time, never committed to a file.
+
 Once Langflow is running:
 
 1. Log in and import `sdg/config/langflow-flow-backup.json` — the actual
