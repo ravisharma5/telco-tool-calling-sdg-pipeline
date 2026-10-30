@@ -94,6 +94,11 @@ langflow:
         value: "/app/db/alembic.log"
       - name: LANGFLOW_UPDATE_STARTER_PROJECTS
         value: "false"
+      # Langflow's run tracing writes a trace row for every agent step. Under
+      # SDG volume it grew one instance's database to ~23 GB and caused
+      # "database is locked" stalls in an external 10-process fleet run.
+      - name: LANGFLOW_DEACTIVATE_TRACING
+        value: "true"
       # Points the agent flow's model component at your own model endpoint
       # instead of a public API -- see "Two places the model is configured"
       # in the README for why this is separate from flow-training.yaml's

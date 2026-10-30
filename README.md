@@ -118,6 +118,10 @@ start instead of hitting them later:
   works fine for a single pod but won't survive a reschedule losing its
   volume, and can't be shared if you ever want more than one replica.
   Point it at Postgres instead once this matters to you.
+- `LANGFLOW_DEACTIVATE_TRACING=true` — Langflow's run tracing writes a row
+  per agent step into its own database. At SDG volume that grew one
+  instance's database to ~23 GB and caused "database is locked" stalls.
+  `sdg/openshift/langflow-values.yaml` sets it.
 - `LANGFLOW_NUM_WORKERS` — this, not CPU or memory, turned out to be the
   real concurrency ceiling. Raising `GENERATION_MAX_CONCURRENCY` in
   `run-generation.py` without raising this in lockstep just queues the
@@ -592,6 +596,15 @@ For a scenario with a known `tool_subset`, `run-generation.py` resamples up to 3
 `LLMChatBlock` steps (question generation, quality judging) honor `max_concurrency`. The `AgentBlock` steps that call tools looked like they didn't, in early testing — they ran one after another regardless of the setting, and a curriculum tier took 2 to 3.5 hours with one self-hosted model replica.
 
 The real cause wasn't `AgentBlock` ignoring concurrency, it was Langflow itself. Langflow runs as a single-replica app backed by its own database (SQLite by default, Postgres if you've pointed `LANGFLOW_DATABASE_URL` at one) — it can't be horizontally scaled the normal way, a second replica would start with an empty flow and no tools configured. What actually controls how many requests it handles at once is `LANGFLOW_NUM_WORKERS`, a separate setting from `GENERATION_MAX_CONCURRENCY`. Confirmed live with `oc adm top`: at `GENERATION_MAX_CONCURRENCY=8` and the default worker count, Langflow was using a small fraction of its CPU limit, nowhere near compute-bound, meaning the worker count was the actual ceiling, not resources. Raise both together — `GENERATION_MAX_CONCURRENCY` in `run-generation.py` and `LANGFLOW_NUM_WORKERS` on however you're running Langflow — or the extra requests just queue up past the connector's timeout instead of actually running concurrently.
+
+### LiteLLM gateways cache identical requests
+
+If your teacher model sits behind a LiteLLM proxy with caching enabled,
+repeated generation prompts come back as identical samples — the proxy
+answers from cache instead of sampling again. Disable caching for SDG calls
+by adding `extra_body: {cache: {no-cache: true}}` to `model_config` in
+`sdg/config/flow-training.yaml`. Endpoints without a LiteLLM cache don't
+need it.
 
 ### Two places the model is configured
 
