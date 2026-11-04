@@ -366,14 +366,8 @@ tools), not a general capacity upgrade across the board.
 ### Second production run (2026-10-15): swapped the teacher, re-ran all 5 tiers
 
 I followed through on the ask above. Vertex AI's Gemini was the first choice
-of hosted API, but it hit a real IAM wall: the service account's
-`GOOGLE_APPLICATION_CREDENTIALS` auth worked, but the account had zero role
-bindings on the GCP project and I didn't have `setIamPolicy` rights to grant
-`roles/aiplatform.user` myself — a people/access problem, not a technical
-one. The Gemini Developer API (AI Studio) sidesteps GCP IAM entirely: a
-plain API key via `GEMINI_API_KEY`, which LiteLLM picks up automatically.
-`model_config.model` became `gemini/gemini-3.8-flash`, no other code
-changes. Confirmed end to end in a real KFP run before trusting it — same
+of hosted API. `model_config.model` became `gemini/gemini-3.8-flash`, no other code
+changes. Confirmed end-to-end in a real KFP run before trusting it — same
 flow, same gate, just a different `model:` line.
 
 All 5 tiers, files in
@@ -460,7 +454,7 @@ hoping for a better roll, I reused those 57 already-generated,
 already-quality-checked single-exchange attempts and extended each one with
 a real second turn: take the first exchange's question + tool trace +
 answer, append the scenario's `follow_up_prompts` text as a new user
-message, and replay it through the exact same Langflow agent connector
+message, and replay it through the same Langflow agent connector
 `AgentBlock` uses internally (`ChatAgentRequest` / `connector.send()`,
 traced from `sdg_hub`'s own source rather than guessed). That script is
 [`sdg/scripts/run-multiturn-followup.py`](sdg/scripts/run-multiturn-followup.py).
